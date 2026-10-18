@@ -49,6 +49,22 @@ let baseImageSize = null; // { w: number, h: number }
 // ----------------------------------------------------------------------------
 
 /**
+ * Google Analytics (GA4) へカスタムイベントを安全に送信する
+ * @param {string} eventName
+ * @param {Object} [params={}]
+ */
+function trackEvent(eventName, params = {}) {
+  try {
+    if (typeof window.gtag === "function") {
+      window.gtag("event", eventName, params);
+    }
+  } catch (err) {
+    console.debug("Analytics event failed:", err);
+  }
+}
+
+
+/**
  * 検索クエリに日本語が含まれているか判定し、Scryfallのlangパラメータを決定する
  * @param {string} query
  * @returns {'ja' | 'en'}
@@ -218,6 +234,11 @@ ui.searchBtn.addEventListener("click", async () => {
   clearApiQueue();
 
   const lang = detectLang(query);
+  trackEvent("search", {
+    search_term: query,
+    match_type: match,
+    detected_lang: lang
+  });
   // Scryfall検索構文: 完全一致の場合は "!" を付与、langパラメータで言語指定
   let q = (match === "exact") ? `!${query}` : query;
   q += ` lang:${lang}`;
@@ -242,6 +263,7 @@ ui.searchBtn.addEventListener("click", async () => {
     ui.results.innerHTML = "";
 
     if (allCards.length === 0) {
+      trackEvent("search_no_results", { search_term: query });
       ui.results.innerHTML = "<p class='search-message empty'>該当するカードが見つかりませんでした。</p>";
       return;
     }
@@ -529,6 +551,8 @@ function renderLangButtons(el, langs, initialLang, target) {
       // すでに同じ言語かつ同じURLが表示されている場合はスキップ
       if (currentLang === lang && cardImg.src === item.url) return;
 
+      trackEvent("change_card_language", { target_lang: lang });
+
       currentLang = lang;
       updateHighlight(true);
 
@@ -616,6 +640,7 @@ ui.dropArea.addEventListener("drop", (e) => {
     const cardRatio = cardH / cardW;
     if (!baseImageSize) baseImageSize = { w: cardW, h: cardH };
     droppedCards.push({ url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
+    trackEvent("add_card", { total_cards: droppedCards.length, method: "drop_canvas" });
     renderDropPreview();
     updateSizeInfo();
   }
@@ -655,6 +680,7 @@ async function handleFiles(files) {
       console.error("画像の読み込みに失敗しました:", err);
     }
   }
+  trackEvent("upload_image", { file_count: files.length, total_cards: droppedCards.length });
   renderDropPreview();
   updateSizeInfo();
 }
@@ -914,6 +940,7 @@ function createPreviewCard(cardData, idx) {
         // 前から後ろへ移動する場合、削除によってインデックスがずれるのを補正
         if (fromIdx < insertAt) insertAt--;
         droppedCards.splice(insertAt, 0, item);
+        trackEvent("reorder_cards");
         renderDropPreview(); updateSizeInfo();
       }
     } else {
@@ -926,6 +953,7 @@ function createPreviewCard(cardData, idx) {
         const cardRatio = cardH / cardW;
         if (!baseImageSize) baseImageSize = { w: cardW, h: cardH };
         droppedCards.splice(insertAt, 0, { url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
+        trackEvent("add_card", { total_cards: droppedCards.length, method: "drop_between" });
         renderDropPreview(); updateSizeInfo();
       }
     }
@@ -939,6 +967,7 @@ function createPreviewCard(cardData, idx) {
     if (droppedCards.length === 0) {
       baseImageSize = null;
     }
+    trackEvent("remove_card", { remaining_cards: droppedCards.length });
     renderDropPreview(); updateSizeInfo();
   };
 
@@ -946,11 +975,13 @@ function createPreviewCard(cardData, idx) {
   card.querySelector(".rotate-l").onclick = (e) => {
     e.stopPropagation();
     currentCardData.rotation = (currentCardData.rotation - 90 + 360) % 360;
+    trackEvent("rotate_card", { direction: "left", rotation: currentCardData.rotation });
     renderDropPreview(); updateSizeInfo();
   };
   card.querySelector(".rotate-r").onclick = (e) => {
     e.stopPropagation();
     currentCardData.rotation = (currentCardData.rotation + 90) % 360;
+    trackEvent("rotate_card", { direction: "right", rotation: currentCardData.rotation });
     renderDropPreview(); updateSizeInfo();
   };
 
@@ -1026,6 +1057,13 @@ ui.generateBtn.addEventListener("click", async () => {
   link.download = `MTG-Tile_${new Date().toISOString().slice(0,10)}_${Date.now()}.png`;
   link.href = canvas.toDataURL("image/png");
   link.click();
+
+  trackEvent("generate_image", {
+    card_count: droppedCards.length,
+    columns: settings.columns,
+    canvas_width: finalCanvasWidth,
+    canvas_height: totalHeight
+  });
 
   } finally {
     // ローディング表示を解除
@@ -1130,6 +1168,7 @@ ui.clearBtn.addEventListener("click", async () => {
 
   droppedCards = [];
   baseImageSize = null;
+  trackEvent("clear_canvas");
   renderDropPreview();
   updateSizeInfo();
 });
@@ -1155,6 +1194,7 @@ function updateSizeInfo() {
 // インフォメーションモーダルの制御
 ui.infoBtn.addEventListener("click", () => {
   ui.infoModal.classList.add("show");
+  trackEvent("view_about");
 });
 ui.closeModalBtn.addEventListener("click", () => {
   ui.infoModal.classList.remove("show");
