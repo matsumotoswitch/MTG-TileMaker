@@ -75,6 +75,15 @@ function detectLang(query) {
 }
 
 /**
+ * 比較用に文字列を正規化（小文字化、半角・全角コロンの統一、余分な空白の除去）
+ * @param {string|null} str
+ * @returns {string}
+ */
+function normalizeForCompare(str) {
+  return (str || "").toLowerCase().replace(/[:：]/g, ":").trim();
+}
+
+/**
  * カードオブジェクトから画像URLを取得
  * 両面カードの場合、検索クエリに一致する面を優先して返すロジックを含む
  * @param {Object} card Scryfall APIから返却されたカードオブジェクト
@@ -84,19 +93,21 @@ function detectLang(query) {
 function getCardImageUrl(card, query = null) {
   // 両面カードかつクエリがある場合、名前にマッチする面を探索
   if (query && card.card_faces && card.card_faces.length > 1) {
-    const lowerQ = query.toLowerCase();
+    const normQ = normalizeForCompare(query);
     const matchedFaces = card.card_faces.filter(face => {
-      return (face.name && face.name.toLowerCase().includes(lowerQ)) || (face.printed_name && face.printed_name.toLowerCase().includes(lowerQ));
+      const n = normalizeForCompare(face.name);
+      const pn = normalizeForCompare(face.printed_name);
+      return (n && n.includes(normQ)) || (pn && pn.includes(normQ));
     });
 
     if (matchedFaces.length > 0) {
       // 完全一致 > 前方一致 > 部分一致 の順で優先度を決定
       matchedFaces.sort((a, b) => {
         const getScore = (f) => {
-          const n = (f.name || "").toLowerCase();
-          const pn = (f.printed_name || "").toLowerCase();
-          if (n === lowerQ || pn === lowerQ) return 0; // 完全一致
-          if (n.startsWith(lowerQ) || pn.startsWith(lowerQ)) return 1; // 前方一致
+          const n = normalizeForCompare(f.name);
+          const pn = normalizeForCompare(f.printed_name);
+          if (n === normQ || pn === normQ) return 0; // 完全一致
+          if (n.startsWith(normQ) || pn.startsWith(normQ)) return 1; // 前方一致
           return 2; // 部分一致
         };
         return getScore(a) - getScore(b);
@@ -224,6 +235,25 @@ ui.searchInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") ui.searchBtn.click();
 });
 
+/**
+ * Scryfallクエリを実行し、最大MAX_PAGESまでページネーションを辿って全カードを取得する
+ * @param {string} q
+ * @returns {Promise<Array<Object>>}
+ */
+async function fetchCardsByQuery(q) {
+  let url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints&order=name`;
+  let cards = [];
+  let pageCount = 0;
+  while (url && pageCount < MAX_PAGES) {
+    const data = await fetchScryfall(url, true);
+    if (!data.data) break;
+    cards = cards.concat(data.data);
+    url = data.has_more ? data.next_page : null;
+    pageCount++;
+  }
+  return cards;
+}
+
 // 検索ボタンクリック時の処理
 ui.searchBtn.addEventListener("click", async () => {
   const query = ui.searchInput.value.trim();
@@ -239,25 +269,56 @@ ui.searchBtn.addEventListener("click", async () => {
     match_type: match,
     detected_lang: lang
   });
-  // Scryfall検索構文: 完全一致の場合は "!" を付与、langパラメータで言語指定
-  let q = (match === "exact") ? `!${query}` : query;
-  q += ` lang:${lang}`;
 
-  // unique=prints: 同名カードでもセット違いなどを全て取得する
-  let url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints&order=name`;
+  // 記号や構文エラーを防ぐためクォートを除去し、言語に応じたコロンを正規化
+  let normalized = query.replace(/"/g, '').trim();
+  if (lang === "ja") {
+    normalized = normalized.replace(/:/g, '：'); // 日本語公式カード名は全角コロン
+  } else {
+    normalized = normalized.replace(/：/g, ':'); // 英語カード名は半角コロン
+  }
+
   ui.results.innerHTML = "<p class='search-message loading'>検索中...</p>";
 
-  // ページネーション処理：has_moreがtrueの間、next_pageを辿って全件取得
   try {
     let allCards = [];
-    let pageCount = 0;
-    while (url && pageCount < MAX_PAGES) {
-      // ユーザーのメイン検索は最優先で即時実行
-      const data = await fetchScryfall(url, true);
-      if (!data.data) break;
-      allCards = allCards.concat(data.data);
-      url = data.has_more ? data.next_page : null;
-      pageCount++;
+
+    if (match === "exact") {
+      // 1. 完全一致構文 !"..." で検索（スペースや記号を含むカード名に対応）
+      allCards = await fetchCardsByQuery(`!"${normalized}" lang:${lang}`);
+
+      // 2. 0件の場合（「召喚：アニマ」などコロン等の記号を含みScryfallの完全一致インデックスが効かない場合）、
+      // フレーズ検索で候補を取得し、クライアント側で完全一致判定を行う
+      if (allCards.length === 0) {
+        const candidates = await fetchCardsByQuery(`"${normalized}" lang:${lang}`);
+        const normCompare = normalizeForCompare(normalized);
+        allCards = candidates.filter(card => {
+          const pn = normalizeForCompare(card.printed_name);
+          const n = normalizeForCompare(card.name);
+          if (pn === normCompare || n === normCompare) return true;
+          if (card.card_faces) {
+            return card.card_faces.some(f => {
+              const fpn = normalizeForCompare(f.printed_name);
+              const fn = normalizeForCompare(f.name);
+              return fpn === normCompare || fn === normCompare;
+            });
+          }
+          return false;
+        });
+      }
+    } else {
+      // 部分一致:
+      // 1. コロンや記号がScryfallの構文エラーにならないようダブルクォーテーションで囲んでフレーズ検索
+      allCards = await fetchCardsByQuery(`"${normalized}" lang:${lang}`);
+
+      // 2. 0件かつスペース区切りが含まれる場合、各単語のAND検索にフォールバック
+      if (allCards.length === 0 && /\s+/.test(normalized)) {
+        const words = normalized.split(/\s+/).filter(Boolean);
+        if (words.length > 1) {
+          const wordsQ = words.map(w => `"${w}"`).join(' ') + ` lang:${lang}`;
+          allCards = await fetchCardsByQuery(wordsQ);
+        }
+      }
     }
 
     ui.results.innerHTML = "";
@@ -269,7 +330,7 @@ ui.searchBtn.addEventListener("click", async () => {
     }
 
     allCards.forEach(card => {
-      addCardResult(card, query);
+      addCardResult(card, normalized);
     });
   } catch (e) {
     if (e.message !== "Canceled by new search") {
@@ -285,10 +346,11 @@ function addCardResult(card, query = null) {
 
   // 両面カードの場合、クエリにヒットした面を個別に抽出してリスト化
   if (query && card.card_faces && card.card_faces.length > 1) {
-    const lowerQ = query.toLowerCase();
+    const normQ = normalizeForCompare(query);
     const matchedFaces = card.card_faces.filter(face => {
-      return (face.name && face.name.toLowerCase().includes(lowerQ)) || 
-             (face.printed_name && face.printed_name.toLowerCase().includes(lowerQ));
+      const n = normalizeForCompare(face.name);
+      const pn = normalizeForCompare(face.printed_name);
+      return (n && n.includes(normQ)) || (pn && pn.includes(normQ));
     });
 
     if (matchedFaces.length > 0) {
@@ -310,7 +372,7 @@ function addCardResult(card, query = null) {
     if (imgUrl) {
       targets.push({
         imgUrl: imgUrl,
-        displayName: card.name,
+        displayName: card.printed_name || card.name,
         faceIndex: -1
       });
     }
