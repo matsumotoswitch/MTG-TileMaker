@@ -32,6 +32,10 @@ const MAX_CANVAS_AREA = 100000000;
 const MAX_HISTORY = 50;
 // メタデータ文字列の最大長
 const META_MAX_LENGTH = 200;
+// 配置状態の自動保存設定
+const AUTOSAVE_KEY = "mtgTileMaker.autosave.v1";
+const AUTOSAVE_VERSION = 1;
+const AUTOSAVE_DEBOUNCE_MS = 300;
 
 const ui = {
   results: document.getElementById("results"),
@@ -70,6 +74,8 @@ let droppedCards = []; // Array<{ url: string, rotation: number, w: number, h: n
 // 配置操作のUndo/Redo履歴（スナップショット配列と現在位置）
 let history = [[]];
 let historyIndex = 0;
+// 自動保存デバウンス用タイマーID
+let autosaveTimerId = null;
 // 検索リクエストの世代管理（古い検索結果の上書き防止）
 let searchGeneration = 0;
 let isSearching = false;
@@ -1123,6 +1129,168 @@ function updateHistoryButtons() {
 }
 
 /**
+ * 回転角を 0 / 90 / 180 / 270 に正規化する
+ * @param {*} rot
+ * @returns {number}
+ */
+function normalizeRotation(rot) {
+  const n = Number(rot);
+  if (!Number.isFinite(n)) return 0;
+  const snapped = Math.round(n / 90) * 90;
+  return ((snapped % 360) + 360) % 360;
+}
+
+/**
+ * 現在の設定値を自動保存用に収集・正規化する
+ * @returns {Object}
+ */
+function collectCurrentSettings() {
+  const checkedMatch = document.querySelector('input[name="match"]:checked');
+  const alignVal = ["left", "center", "right"].includes(ui.settings.align.value)
+    ? ui.settings.align.value
+    : "center";
+  const matchVal = checkedMatch && (checkedMatch.value === "partial" || checkedMatch.value === "exact")
+    ? checkedMatch.value
+    : "partial";
+  const clampedTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 20000);
+
+  return {
+    columns: clampInt(ui.settings.columns.value, 1, 1, 20),
+    cardWidth: clampInt(ui.settings.cardWidth.value, 200, 50, 2000),
+    gap: clampInt(ui.settings.gap.value, 0, 0, 1000),
+    totalWidth: clampedTotalWidth > 0 ? clampedTotalWidth : null,
+    align: alignVal,
+    match: matchVal
+  };
+}
+
+/**
+ * 配置状態と設定を localStorage に自動保存する
+ * 容量超過時は data: URL（ローカル画像）を除いて再保存を試みる
+ */
+function saveAutosave() {
+  if (autosaveTimerId !== null) {
+    clearTimeout(autosaveTimerId);
+    autosaveTimerId = null;
+  }
+
+  try {
+    if (typeof localStorage === "undefined") return;
+
+    const settings = collectCurrentSettings();
+    const buildPayload = (cards) => JSON.stringify({
+      version: AUTOSAVE_VERSION,
+      savedAt: Date.now(),
+      cards: cloneCardsSnapshot(cards),
+      settings
+    });
+
+    try {
+      localStorage.setItem(AUTOSAVE_KEY, buildPayload(droppedCards));
+    } catch (err) {
+      const nonLocalCards = droppedCards.filter(c => typeof c.url === "string" && !c.url.startsWith("data:"));
+      if (nonLocalCards.length < droppedCards.length) {
+        try {
+          localStorage.setItem(AUTOSAVE_KEY, buildPayload(nonLocalCards));
+          console.warn("自動保存の容量上限を超えたため、ローカル画像を除いて保存しました:", err);
+          return;
+        } catch (retryErr) {
+          console.warn("自動保存の再試行に失敗しました:", retryErr);
+          return;
+        }
+      }
+      console.warn("自動保存に失敗しました:", err);
+    }
+  } catch (err) {
+    console.warn("自動保存処理でエラーが発生しました:", err);
+  }
+}
+
+/**
+ * 設定変更時など向けにデバウンス付きで自動保存を予約する
+ */
+function scheduleAutosave() {
+  if (autosaveTimerId !== null) {
+    clearTimeout(autosaveTimerId);
+  }
+  autosaveTimerId = setTimeout(() => {
+    autosaveTimerId = null;
+    saveAutosave();
+  }, AUTOSAVE_DEBOUNCE_MS);
+}
+
+/**
+ * 保存済みカード1件を検証・正規化する
+ * @param {*} card
+ * @returns {Object|null}
+ */
+function sanitizeSavedCard(card) {
+  if (!card || typeof card !== "object" || Array.isArray(card)) return null;
+  if (typeof card.url !== "string" || !card.url.trim()) return null;
+  const w = Number(card.w);
+  const h = Number(card.h);
+  if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) return null;
+
+  return {
+    url: card.url,
+    rotation: normalizeRotation(card.rotation),
+    w,
+    h,
+    ratio: h / w,
+    meta: sanitizeMeta(card.meta)
+  };
+}
+
+/**
+ * localStorage から配置状態と設定を検証して復元する
+ */
+function restoreAutosave() {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const raw = localStorage.getItem(AUTOSAVE_KEY);
+    if (!raw) return;
+
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || parsed.version !== AUTOSAVE_VERSION) {
+      return;
+    }
+
+    if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
+      const s = parsed.settings;
+      if (s.columns !== undefined && s.columns !== null && s.columns !== "") {
+        ui.settings.columns.value = String(clampInt(s.columns, 3, 1, 20));
+      }
+      if (s.cardWidth !== undefined && s.cardWidth !== null && s.cardWidth !== "") {
+        ui.settings.cardWidth.value = String(clampInt(s.cardWidth, 400, 50, 2000));
+      }
+      if (s.gap !== undefined && s.gap !== null && s.gap !== "") {
+        ui.settings.gap.value = String(clampInt(s.gap, 10, 0, 1000));
+      }
+      if (s.totalWidth === null || s.totalWidth === "") {
+        ui.settings.totalWidth.value = "";
+      } else if (s.totalWidth !== undefined) {
+        const tw = clampInt(s.totalWidth, 0, 0, 20000);
+        ui.settings.totalWidth.value = tw > 0 ? String(tw) : "";
+      }
+      if (["left", "center", "right"].includes(s.align)) {
+        ui.settings.align.value = s.align;
+      }
+      if (s.match === "partial" || s.match === "exact") {
+        const radio = document.querySelector(`input[name="match"][value="${s.match}"]`);
+        if (radio) radio.checked = true;
+      }
+    }
+
+    if (Array.isArray(parsed.cards)) {
+      droppedCards = parsed.cards.map(sanitizeSavedCard).filter(Boolean);
+    }
+  } catch (err) {
+    console.warn("自動保存データの復元に失敗しました:", err);
+    droppedCards = [];
+  }
+}
+
+/**
  * 現在の droppedCards を履歴に記録する
  */
 function recordHistory() {
@@ -1135,6 +1303,7 @@ function recordHistory() {
   }
   historyIndex = history.length - 1;
   updateHistoryButtons();
+  saveAutosave();
 }
 
 /**
@@ -1148,6 +1317,7 @@ function undo() {
   renderDropPreview();
   updateSizeInfo();
   updateHistoryButtons();
+  saveAutosave();
   return true;
 }
 
@@ -1162,6 +1332,7 @@ function redo() {
   renderDropPreview();
   updateSizeInfo();
   updateHistoryButtons();
+  saveAutosave();
   return true;
 }
 
@@ -2018,7 +2189,6 @@ if (ui.undoBtn) {
 if (ui.redoBtn) {
   ui.redoBtn.addEventListener("click", () => redo());
 }
-updateHistoryButtons();
 
 function isEditableTarget(el) {
   if (!el || typeof el !== "object") return false;
@@ -2098,9 +2268,31 @@ function updateSizeInfo() {
 // 設定入力欄の変更イベントリスナー
 ["columns", "cardWidth", "gap", "totalWidth", "align"].forEach(id => {
   document.getElementById(id).addEventListener("input", () => {
-    renderDropPreview(); updateSizeInfo();
+    renderDropPreview();
+    updateSizeInfo();
+    scheduleAutosave();
   });
 });
+
+// 検索一致方式（部分一致／完全一致）の変更も自動保存する
+document.querySelectorAll('input[name="match"]').forEach(radio => {
+  radio.addEventListener("change", () => {
+    scheduleAutosave();
+  });
+});
+
+// タブを閉じる／リロードする直前にデバウンス待ちの未保存状態を確定保存する
+window.addEventListener("beforeunload", () => {
+  saveAutosave();
+});
+
+// 起動時の復元と初期描画（復元した配置をUndo履歴の初期状態にする）
+restoreAutosave();
+history = [cloneCardsSnapshot(droppedCards)];
+historyIndex = 0;
+renderDropPreview();
+updateSizeInfo();
+updateHistoryButtons();
 
 // インフォメーションモーダルの制御
 if (ui.appVersion) {
