@@ -39,6 +39,9 @@ const ui = {
   searchInput: document.getElementById("searchInput"),
   searchBtn: document.getElementById("searchBtn"),
   generateBtn: document.getElementById("generateBtn"),
+  copyImageBtn: document.getElementById("copyImageBtn"),
+  outputFormat: document.getElementById("outputFormat"),
+  outputBackground: document.getElementById("outputBackground"),
   infoBtn: document.getElementById("infoBtn"),
   infoModal: document.getElementById("infoModal"),
   appVersion: document.getElementById("appVersion"),
@@ -1621,10 +1624,57 @@ function createPreviewCard(cardData, idx) {
   return card;
 }
 
-// 最終的な画像を生成してダウンロードする
-ui.generateBtn.addEventListener("click", async () => {
+// ----------------------------------------------------------------------------
+// 出力（ダウンロード／クリップボードコピー）
+// ----------------------------------------------------------------------------
+const OUTPUT_FORMATS = {
+  png: { mime: "image/png", ext: "png" },
+  jpeg: { mime: "image/jpeg", ext: "jpg" },
+  webp: { mime: "image/webp", ext: "webp" }
+};
+const OUTPUT_BACKGROUNDS = ["transparent", "white", "black"];
+const OUTPUT_QUALITY = 0.92;
+const OUTPUT_PREFS_KEY = "mtgTileMaker.outputPrefs";
+
+/**
+ * 保存済みの出力形式・背景を localStorage から復元する
+ */
+function loadOutputPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(OUTPUT_PREFS_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      if (OUTPUT_FORMATS[saved.format]) ui.outputFormat.value = saved.format;
+      if (OUTPUT_BACKGROUNDS.includes(saved.background)) ui.outputBackground.value = saved.background;
+    }
+  } catch (err) {
+    console.debug("出力設定の復元に失敗:", err);
+  }
+}
+
+/**
+ * 現在の出力形式・背景を localStorage へ保存する
+ */
+function saveOutputPrefs() {
+  try {
+    localStorage.setItem(OUTPUT_PREFS_KEY, JSON.stringify({
+      format: ui.outputFormat.value,
+      background: ui.outputBackground.value
+    }));
+  } catch (err) {
+    console.debug("出力設定の保存に失敗:", err);
+  }
+}
+
+/**
+ * 出力用Canvasを組み立てる（ダウンロードとコピーの共通処理）
+ * サイズ上限・読み込み失敗の確認モーダルもここで行う
+ * @param {string} background "transparent" | "white" | "black"
+ * @returns {Promise<{ canvas: HTMLCanvasElement, layout: Object, failedCount: number } | null>}
+ *   0枚・サイズ超過・キャンセル時は null
+ */
+async function buildOutputCanvas(background) {
   const layout = calculateLayout();
-  if (!layout) return;
+  if (!layout) return null;
 
   const { rows, totalHeight, finalCanvasWidth, settings } = layout;
   const { gap, align } = settings;
@@ -1644,100 +1694,114 @@ ui.generateBtn.addEventListener("click", async () => {
       cancelText: null,
       isDanger: false
     });
-    return;
+    return null;
   }
 
-  // ローディング表示：ボタンを無効化して進捗を表示
+  // 高解像度画像を並列取得（高速化）
+  const imgs = await Promise.all(
+    droppedCards.map(c => loadImage(c.url).catch(e => {
+      console.warn("画像のロードをスキップ:", c.url, e);
+      return null;
+    }))
+  );
+
+  const failedCount = imgs.filter(img => !img).length;
+  if (failedCount > 0) {
+    const proceed = await showCustomModal({
+      title: "画像の読み込み失敗",
+      message: `${failedCount}枚の画像を読み込めませんでした。空白のまま生成しますか？`,
+      okText: "生成する",
+      cancelText: "キャンセル",
+      isDanger: false
+    });
+    if (!proceed) return null;
+  }
+
+  // Canvasの作成
+  const canvas = document.createElement("canvas");
+  canvas.width = finalCanvasWidth;
+  canvas.height = totalHeight;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas 2Dコンテキストを取得できませんでした");
+  }
+
+  // 背景色（白・黒の場合は全面を塗りつぶす）
+  if (background === "white" || background === "black") {
+    ctx.fillStyle = background === "white" ? "#ffffff" : "#000000";
+    ctx.fillRect(0, 0, finalCanvasWidth, totalHeight);
+  }
+
+  let currentY = 0;
+  rows.forEach((row, rowIdx) => {
+    // 行ごとの配置開始X座標（左揃え、中央揃え、右揃え、はみ出し時は0に制限）
+    let currentX = (align === "center")
+      ? Math.max(0, (finalCanvasWidth - row.width) / 2)
+      : (align === "right")
+        ? Math.max(0, finalCanvasWidth - row.width)
+        : 0;
+
+    row.items.forEach((item, itemIdx) => {
+      const cardIdx = rowIdx * settings.columns + itemIdx;
+      const img = imgs[cardIdx];
+      if (!img) { currentX += item.w + gap; return; }
+
+      ctx.save();
+      const cx = currentX + item.w / 2;
+      const cy = currentY + item.h / 2;
+      // 回転の中心となる座標へ移動
+      ctx.translate(cx, cy);
+      // Canvasコンテキストを回転させて描画
+      ctx.rotate(item.rotation * Math.PI / 180);
+
+      const isRotated = (item.rotation / 90) % 2 !== 0;
+      // 回転している場合、描画する画像の幅と高さを入れ替える必要がある
+      // (コンテキストが回転しているため、描画矩形は元の向きで指定する)
+      const drawW = isRotated ? item.h : item.w;
+      const drawH = isRotated ? item.w : item.h;
+
+      ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.restore();
+
+      currentX += item.w + gap;
+    });
+    currentY += row.height + gap;
+  });
+
+  return { canvas, layout, failedCount };
+}
+
+/**
+ * Canvas を Blob に変換する（Promise版 toBlob）
+ * @param {HTMLCanvasElement} canvas
+ * @param {string} mime
+ * @param {number} [quality]
+ * @returns {Promise<Blob>}
+ */
+function canvasToBlob(canvas, mime, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("画像データの生成に失敗しました"));
+    }, mime, quality);
+  });
+}
+
+/**
+ * 出力処理のボタン状態管理とエラー表示を共通化するラッパー
+ * @param {HTMLButtonElement} btn
+ * @param {string} busyText
+ * @param {() => Promise<void>} task
+ */
+async function runOutputTask(btn, busyText, task) {
+  const originalText = btn.textContent;
   ui.generateBtn.disabled = true;
-  const originalText = ui.generateBtn.textContent;
-  ui.generateBtn.textContent = "生成中...";
-
+  ui.copyImageBtn.disabled = true;
+  btn.textContent = busyText;
   try {
-    // 高解像度画像を並列取得（高速化）
-    const imgs = await Promise.all(
-      droppedCards.map(c => loadImage(c.url).catch(e => {
-        console.warn("画像のロードをスキップ:", c.url, e);
-        return null;
-      }))
-    );
-
-    const failedCount = imgs.filter(img => !img).length;
-    if (failedCount > 0) {
-      const proceed = await showCustomModal({
-        title: "画像の読み込み失敗",
-        message: `${failedCount}枚の画像を読み込めませんでした。空白のまま生成しますか？`,
-        okText: "生成する",
-        cancelText: "キャンセル",
-        isDanger: false
-      });
-      if (!proceed) return;
-    }
-
-    // Canvasの作成
-    const canvas = document.createElement("canvas");
-    canvas.width = finalCanvasWidth;
-    canvas.height = totalHeight;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Canvas 2Dコンテキストを取得できませんでした");
-    }
-
-    let currentY = 0;
-    rows.forEach((row, rowIdx) => {
-      // 行ごとの配置開始X座標（左揃え、中央揃え、右揃え、はみ出し時は0に制限）
-      let currentX = (align === "center")
-        ? Math.max(0, (finalCanvasWidth - row.width) / 2)
-        : (align === "right")
-          ? Math.max(0, finalCanvasWidth - row.width)
-          : 0;
-
-      row.items.forEach((item, itemIdx) => {
-        const cardIdx = rowIdx * settings.columns + itemIdx;
-        const img = imgs[cardIdx];
-        if (!img) { currentX += item.w + gap; return; }
-
-        ctx.save();
-        const cx = currentX + item.w / 2;
-        const cy = currentY + item.h / 2;
-        // 回転の中心となる座標へ移動
-        ctx.translate(cx, cy);
-        // Canvasコンテキストを回転させて描画
-        ctx.rotate(item.rotation * Math.PI / 180);
-
-        const isRotated = (item.rotation / 90) % 2 !== 0;
-        // 回転している場合、描画する画像の幅と高さを入れ替える必要がある
-        // (コンテキストが回転しているため、描画矩形は元の向きで指定する)
-        const drawW = isRotated ? item.h : item.w;
-        const drawH = isRotated ? item.w : item.h;
-
-        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-        ctx.restore();
-
-        currentX += item.w + gap;
-      });
-      currentY += row.height + gap;
-    });
-
-    // 画像のダウンロード
-    const dataUrl = canvas.toDataURL("image/png");
-    if (!dataUrl || dataUrl === "data:,") {
-      throw new Error("画像データの生成に失敗しました");
-    }
-
-    const link = document.createElement("a");
-    link.download = `MTG-Tile_${new Date().toISOString().slice(0, 10)}_${Date.now()}.png`;
-    link.href = dataUrl;
-    link.click();
-
-    trackEvent("generate_image", {
-      card_count: droppedCards.length,
-      columns: settings.columns,
-      canvas_width: finalCanvasWidth,
-      canvas_height: totalHeight,
-      failed_count: failedCount
-    });
+    await task();
   } catch (err) {
-    console.error("画像生成に失敗しました:", err);
+    console.error("画像出力に失敗しました:", err);
     await showCustomModal({
       title: "画像生成エラー",
       message: "画像の生成に失敗しました。出力サイズやカード枚数を調整して再度お試しください。",
@@ -1746,11 +1810,105 @@ ui.generateBtn.addEventListener("click", async () => {
       isDanger: false
     });
   } finally {
-    // ローディング表示を解除
     ui.generateBtn.disabled = false;
-    ui.generateBtn.textContent = originalText;
+    ui.copyImageBtn.disabled = false;
+    if (btn.textContent === busyText) btn.textContent = originalText;
+  }
+}
+
+// 最終的な画像を生成してダウンロードする
+ui.generateBtn.addEventListener("click", async () => {
+  if (droppedCards.length === 0) return;
+
+  await runOutputTask(ui.generateBtn, "生成中...", async () => {
+    const format = OUTPUT_FORMATS[ui.outputFormat.value] ? ui.outputFormat.value : "png";
+    const selectedBg = OUTPUT_BACKGROUNDS.includes(ui.outputBackground.value) ? ui.outputBackground.value : "transparent";
+    // JPEGは透明を持てないため、透明指定でも白背景にする
+    const background = (format === "jpeg" && selectedBg === "transparent") ? "white" : selectedBg;
+
+    const built = await buildOutputCanvas(background);
+    if (!built) return;
+    const { canvas, layout, failedCount } = built;
+
+    const spec = OUTPUT_FORMATS[format];
+    const blob = await canvasToBlob(canvas, spec.mime, format === "png" ? undefined : OUTPUT_QUALITY);
+
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.download = `MTG-Tile_${new Date().toISOString().slice(0, 10)}_${Date.now()}.${spec.ext}`;
+    link.href = blobUrl;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+
+    trackEvent("generate_image", {
+      card_count: droppedCards.length,
+      columns: layout.settings.columns,
+      canvas_width: layout.finalCanvasWidth,
+      canvas_height: layout.totalHeight,
+      failed_count: failedCount,
+      format,
+      background
+    });
+  });
+});
+
+// 生成画像をPNGでクリップボードへコピーする
+ui.copyImageBtn.addEventListener("click", async () => {
+  if (droppedCards.length === 0) return;
+
+  const originalText = ui.copyImageBtn.textContent;
+  let copied = false;
+
+  await runOutputTask(ui.copyImageBtn, "生成中...", async () => {
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== "function" || typeof window.ClipboardItem !== "function") {
+      await showCustomModal({
+        title: "コピーできません",
+        message: "この環境ではクリップボードへの画像コピーを利用できません。「画像生成」でダウンロードして保存してください。",
+        okText: "閉じる",
+        cancelText: null,
+        isDanger: false
+      });
+      return;
+    }
+
+    const selectedBg = OUTPUT_BACKGROUNDS.includes(ui.outputBackground.value) ? ui.outputBackground.value : "transparent";
+    const built = await buildOutputCanvas(selectedBg);
+    if (!built) return;
+
+    try {
+      const blob = await canvasToBlob(built.canvas, "image/png");
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    } catch (err) {
+      console.warn("画像のコピーに失敗:", err);
+      await showCustomModal({
+        title: "コピー失敗",
+        message: "画像をクリップボードにコピーできませんでした。「画像生成」でダウンロードして保存してください。",
+        okText: "閉じる",
+        cancelText: null,
+        isDanger: false
+      });
+      return;
+    }
+
+    copied = true;
+    trackEvent("copy_image", {
+      card_count: droppedCards.length,
+      canvas_width: built.layout.finalCanvasWidth,
+      canvas_height: built.layout.totalHeight,
+      failed_count: built.failedCount,
+      background: selectedBg
+    });
+  });
+
+  if (copied) {
+    ui.copyImageBtn.textContent = "コピーしました";
+    setTimeout(() => { ui.copyImageBtn.textContent = originalText; }, 1500);
   }
 });
+
+ui.outputFormat.addEventListener("change", saveOutputPrefs);
+ui.outputBackground.addEventListener("change", saveOutputPrefs);
+loadOutputPrefs();
 
 /**
  * カスタム確認・通知モーダル（ブラウザのalert/confirmに依存しない）
@@ -1910,7 +2068,7 @@ if (ui.copyListBtn) {
         throw new Error("Clipboard API unavailable");
       }
       await navigator.clipboard.writeText(text);
-      const original = "配置リストをコピー";
+      const original = ui.copyListBtn.dataset.label || (ui.copyListBtn.dataset.label = ui.copyListBtn.textContent);
       ui.copyListBtn.textContent = "コピーしました";
       setTimeout(() => { ui.copyListBtn.textContent = original; }, 1500);
     } catch (err) {

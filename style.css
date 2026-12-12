@@ -123,7 +123,7 @@ select {
   z-index: 1;
 }
 
-#searchBtn, #generateBtn, #clearBtn, #uploadBtn, #undoBtn, #redoBtn {
+#searchBtn, #generateBtn, #clearBtn, #uploadBtn, #copyImageBtn, #undoBtn, #redoBtn {
   width: 100px;
   height: 36px;
   padding: 0 16px;
@@ -142,9 +142,9 @@ select {
   justify-content: center;
 }
 
-#uploadBtn, #generateBtn, #clearBtn {
-  width: 92px;
-  padding: 0 8px;
+#uploadBtn, #generateBtn, #clearBtn, #copyImageBtn {
+  width: 76px;
+  padding: 0 4px;
 }
 
 #undoBtn, #redoBtn {
@@ -157,10 +157,12 @@ select {
 #searchBtn { background: linear-gradient(to bottom, #3a4b5b, #1e2b37); }
 #generateBtn { background: linear-gradient(to bottom, #7d5a2a, #4e3516); }
 #uploadBtn { background: linear-gradient(to bottom, #4a6b3a, #2e4424); }
+#copyImageBtn { background: linear-gradient(to bottom, #3f5f7a, #263a4b); }
 #clearBtn { background: linear-gradient(to bottom, #8b0000, #500000); }
 
-#searchBtn:hover:not(:disabled), #generateBtn:hover:not(:disabled), #clearBtn:hover:not(:disabled), #uploadBtn:hover:not(:disabled), #undoBtn:hover:not(:disabled), #redoBtn:hover:not(:disabled) { filter: brightness(1.5); }
-#searchBtn:active:not(:disabled), #generateBtn:active:not(:disabled), #clearBtn:active:not(:disabled), #uploadBtn:active:not(:disabled), #undoBtn:active:not(:disabled), #redoBtn:active:not(:disabled) { transform: translate(1px, 1px); }
+#searchBtn:hover:not(:disabled), #generateBtn:hover:not(:disabled), #clearBtn:hover:not(:disabled), #uploadBtn:hover:not(:disabled), #copyImageBtn:hover:not(:disabled), #undoBtn:hover:not(:disabled), #redoBtn:hover:not(:disabled) { filter: brightness(1.5); }
+#searchBtn:active:not(:disabled), #generateBtn:active:not(:disabled), #clearBtn:active:not(:disabled), #uploadBtn:active:not(:disabled), #copyImageBtn:active:not(:disabled), #undoBtn:active:not(:disabled), #redoBtn:active:not(:disabled) { transform: translate(1px, 1px); }
+#generateBtn:disabled, #copyImageBtn:disabled { opacity: 0.6; cursor: wait; }
 #undoBtn:disabled, #redoBtn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -170,7 +172,7 @@ select {
   flex-direction: row;
   align-items: flex-end;
   justify-content: flex-start;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
   padding-top: 8px;
 }
@@ -257,7 +259,7 @@ select {
 .size-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
 }
 
 #copyListBtn {
@@ -274,14 +276,24 @@ select {
 #copyListBtn:hover:not(:disabled) { color: #fff; border-color: #fff; }
 #copyListBtn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+.output-select {
+  height: 20px;
+  padding: 0 2px;
+  font-size: 11px;
+}
+.output-format { width: 84px; }
+.output-background { width: 76px; }
+
 #sizeInfo {
   position: relative;
   right: 2px;
+  font-size: 14px;
+  white-space: nowrap;
 }
 
 .button-group {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }

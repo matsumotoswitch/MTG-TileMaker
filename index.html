@@ -109,7 +109,17 @@
 
         <div class="generate-box">
           <div class="size-row">
-            <button id="copyListBtn" type="button" title="配置順のカード名リストをコピー" disabled>配置リストをコピー</button>
+            <button id="copyListBtn" type="button" title="配置順のカード名リストをコピー" disabled>配置リスト</button>
+            <select id="outputFormat" class="output-select output-format" title="出力形式" aria-label="出力形式">
+              <option value="png" selected>PNG</option>
+              <option value="jpeg">JPEG</option>
+              <option value="webp">WebP</option>
+            </select>
+            <select id="outputBackground" class="output-select output-background" title="背景" aria-label="背景">
+              <option value="transparent" selected>透明</option>
+              <option value="white">白</option>
+              <option value="black">黒</option>
+            </select>
             <div id="sizeInfo"></div>
           </div>
           <div class="button-group">
@@ -117,6 +127,7 @@
             <button id="redoBtn" title="やり直し (Ctrl+Shift+Z / Ctrl+Y)" aria-label="やり直し" disabled>↪</button>
             <input type="file" id="fileInput" accept="image/*" multiple />
             <button id="uploadBtn">画像追加</button>
+            <button id="copyImageBtn" title="生成画像をPNGでコピー">画像コピー</button>
             <button id="generateBtn">画像生成</button>
             <button id="clearBtn">クリア</button>
           </div>
