@@ -100,6 +100,12 @@ select {
   width: 110px;
 }
 
+.setting-columns .input-wrapper { width: 76px; }
+.setting-card-width .input-wrapper { width: 92px; }
+.setting-gap .input-wrapper { width: 92px; }
+.setting-total-width .input-wrapper { width: 104px; }
+.setting-align select { width: 104px; }
+
 .setting .input-wrapper input[type="number"] {
   width: 100%;
   padding-right: 28px; /* 単位が被らないように右余白を確保 */
@@ -117,7 +123,7 @@ select {
   z-index: 1;
 }
 
-#searchBtn, #generateBtn, #clearBtn, #uploadBtn {
+#searchBtn, #generateBtn, #clearBtn, #uploadBtn, #undoBtn, #redoBtn {
   width: 100px;
   height: 36px;
   padding: 0 16px;
@@ -136,20 +142,37 @@ select {
   justify-content: center;
 }
 
+#uploadBtn, #generateBtn, #clearBtn {
+  width: 92px;
+  padding: 0 8px;
+}
+
+#undoBtn, #redoBtn {
+  width: 36px;
+  padding: 0;
+  font-size: 16px;
+  background: linear-gradient(to bottom, #5a5852, #383632);
+}
+
 #searchBtn { background: linear-gradient(to bottom, #3a4b5b, #1e2b37); }
 #generateBtn { background: linear-gradient(to bottom, #7d5a2a, #4e3516); }
 #uploadBtn { background: linear-gradient(to bottom, #4a6b3a, #2e4424); }
 #clearBtn { background: linear-gradient(to bottom, #8b0000, #500000); }
 
-#searchBtn:hover, #generateBtn:hover, #clearBtn:hover, #uploadBtn:hover { filter: brightness(1.5); }
-#searchBtn:active, #generateBtn:active, #clearBtn:active, #uploadBtn:active { transform: translate(1px, 1px); }
+#searchBtn:hover:not(:disabled), #generateBtn:hover:not(:disabled), #clearBtn:hover:not(:disabled), #uploadBtn:hover:not(:disabled), #undoBtn:hover:not(:disabled), #redoBtn:hover:not(:disabled) { filter: brightness(1.5); }
+#searchBtn:active:not(:disabled), #generateBtn:active:not(:disabled), #clearBtn:active:not(:disabled), #uploadBtn:active:not(:disabled), #undoBtn:active:not(:disabled), #redoBtn:active:not(:disabled) { transform: translate(1px, 1px); }
+#undoBtn:disabled, #redoBtn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
 
 .settings {
   flex-direction: row;
   align-items: flex-end;
   justify-content: flex-start;
   gap: 8px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  padding-top: 8px;
 }
 
 .setting {
@@ -239,6 +262,8 @@ select {
 .button-group {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* ==========================================================================
@@ -333,6 +358,10 @@ select {
   width: 100%;
   display: block;
   transition: opacity 0.25s ease, filter 0.25s ease;
+}
+
+.card-item:not(.is-loaded) .card-img {
+  aspect-ratio: 488 / 680;
 }
 
 /* ロード中：画像を暗くしてぼかす */

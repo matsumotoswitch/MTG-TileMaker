@@ -70,35 +70,35 @@
     <!-- 右カラム -->
     <section class="right">
       <div class="settings">
-        <div class="setting">
+        <div class="setting setting-columns">
           <label>横枚数</label>
           <div class="input-wrapper" data-unit="枚">
             <input id="columns" type="number" value="3" min="1" max="20" />
           </div>
         </div>
     
-        <div class="setting">
+        <div class="setting setting-card-width">
           <label>カード幅</label>
           <div class="input-wrapper" data-unit="px">
             <input id="cardWidth" type="number" value="400" min="50" max="2000" />
           </div>
         </div>
     
-        <div class="setting">
+        <div class="setting setting-gap">
           <label>カード間隔</label>
           <div class="input-wrapper" data-unit="px">
             <input id="gap" type="number" value="10" min="0" max="1000" />
           </div>
         </div>
 
-        <div class="setting">
+        <div class="setting setting-total-width">
           <label>出力画像幅</label>
           <div class="input-wrapper" data-unit="px">
             <input id="totalWidth" type="number" value="1240" placeholder="自動" min="1" max="20000" />
           </div>
         </div>
 
-        <div class="setting">
+        <div class="setting setting-align">
           <label>横配置</label>
           <select id="align">
             <option value="center" selected>中央揃え</option>
@@ -110,6 +110,8 @@
         <div class="generate-box">
           <div id="sizeInfo"></div>
           <div class="button-group">
+            <button id="undoBtn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す" disabled>↩</button>
+            <button id="redoBtn" title="やり直し (Ctrl+Shift+Z / Ctrl+Y)" aria-label="やり直し" disabled>↪</button>
             <input type="file" id="fileInput" accept="image/*" multiple />
             <button id="uploadBtn">画像追加</button>
             <button id="generateBtn">画像生成</button>

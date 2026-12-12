@@ -28,6 +28,8 @@ const DEFAULT_CARD_RATIO = 680 / 488;
 // 出力Canvasのサイズ上限
 const MAX_CANVAS_DIMENSION = 16384;
 const MAX_CANVAS_AREA = 100000000;
+// Undo/Redo履歴の最大保持件数
+const MAX_HISTORY = 50;
 
 const ui = {
   results: document.getElementById("results"),
@@ -41,6 +43,8 @@ const ui = {
   closeModalBtn: document.getElementById("closeModalBtn"),
   uploadBtn: document.getElementById("uploadBtn"),
   fileInput: document.getElementById("fileInput"),
+  undoBtn: document.getElementById("undoBtn"),
+  redoBtn: document.getElementById("redoBtn"),
   clearBtn: document.getElementById("clearBtn"),
   sizeInfo: document.getElementById("sizeInfo"),
   settings: {
@@ -57,6 +61,9 @@ const ui = {
 // ----------------------------------------------------------------------------
 // ドロップされたカードのリスト。回転状態・サイズ比もここで管理する
 let droppedCards = []; // Array<{ url: string, rotation: number, w: number, h: number, ratio: number }>
+// 配置操作のUndo/Redo履歴（スナップショット配列と現在位置）
+let history = [[]];
+let historyIndex = 0;
 // 検索リクエストの世代管理（古い検索結果の上書き防止）
 let searchGeneration = 0;
 let isSearching = false;
@@ -721,6 +728,7 @@ function createSearchResultCard(target, card) {
     el.dataset.w = String(img.naturalWidth);
     el.dataset.h = String(img.naturalHeight);
     el.querySelector(".size").textContent = `${img.naturalWidth}×${img.naturalHeight}px`;
+    el.classList.add("is-loaded");
     el.classList.remove("is-broken");
     if (!el.classList.contains("is-loading")) {
       el.draggable = true;
@@ -999,6 +1007,66 @@ function renderLangButtons(el, langs, initialLang, target) {
 }
 
 /**
+ * 配置カード配列のスナップショットを作成する（要素も浅くコピーする）
+ * @param {Array<Object>} cards
+ * @returns {Array<Object>}
+ */
+function cloneCardsSnapshot(cards) {
+  return cards.map(card => ({ ...card }));
+}
+
+/**
+ * Undo/Redoボタンの有効・無効状態を更新する
+ */
+function updateHistoryButtons() {
+  if (ui.undoBtn) ui.undoBtn.disabled = historyIndex <= 0;
+  if (ui.redoBtn) ui.redoBtn.disabled = historyIndex >= history.length - 1;
+}
+
+/**
+ * 現在の droppedCards を履歴に記録する
+ */
+function recordHistory() {
+  if (historyIndex < history.length - 1) {
+    history = history.slice(0, historyIndex + 1);
+  }
+  history.push(cloneCardsSnapshot(droppedCards));
+  if (history.length > MAX_HISTORY) {
+    history.shift();
+  }
+  historyIndex = history.length - 1;
+  updateHistoryButtons();
+}
+
+/**
+ * 直前の配置状態へ戻す（Undo）
+ * @returns {boolean} 履歴を移動した場合は true
+ */
+function undo() {
+  if (historyIndex <= 0) return false;
+  historyIndex--;
+  droppedCards = cloneCardsSnapshot(history[historyIndex]);
+  renderDropPreview();
+  updateSizeInfo();
+  updateHistoryButtons();
+  return true;
+}
+
+/**
+ * 取り消した配置状態をやり直す（Redo）
+ * @returns {boolean} 履歴を移動した場合は true
+ */
+function redo() {
+  if (historyIndex >= history.length - 1) return false;
+  historyIndex++;
+  droppedCards = cloneCardsSnapshot(history[historyIndex]);
+  renderDropPreview();
+  updateSizeInfo();
+  updateHistoryButtons();
+  return true;
+}
+
+/**
  * ドロップされたカード情報を検証して配置リストへ追加する
  * @param {{ url: string, w: number|string, h: number|string }} data
  * @param {number|null} [insertAt=null]
@@ -1024,6 +1092,7 @@ function addDroppedCard(data, insertAt = null, method = "drop_canvas") {
   trackEvent("add_card", { total_cards: droppedCards.length, method });
   renderDropPreview();
   updateSizeInfo();
+  recordHistory();
   return true;
 }
 
@@ -1122,6 +1191,7 @@ async function handleFiles(files, insertAt = null) {
     }
     renderDropPreview();
     updateSizeInfo();
+    recordHistory();
   }
 
   trackEvent("upload_image", {
@@ -1396,13 +1466,17 @@ function createPreviewCard(cardData, idx) {
     const fromIdxStr = e.dataTransfer.getData("text/reorder-idx");
     if (fromIdxStr !== "") {
       const fromIdx = parseInt(fromIdxStr, 10);
-      if (Number.isInteger(fromIdx) && fromIdx >= 0 && fromIdx < droppedCards.length && fromIdx !== idx) {
-        const [item] = droppedCards.splice(fromIdx, 1);
-        // 前から後ろへ移動する場合、削除によってインデックスがずれるのを補正
-        if (fromIdx < insertAt) insertAt--;
-        droppedCards.splice(insertAt, 0, item);
-        trackEvent("reorder_cards");
-        renderDropPreview(); updateSizeInfo();
+      if (Number.isInteger(fromIdx) && fromIdx >= 0 && fromIdx < droppedCards.length) {
+        // 前から後ろへ移動する場合、削除によってインデックスがずれるのを補正した最終位置を算出
+        const targetIdx = fromIdx < insertAt ? insertAt - 1 : insertAt;
+        if (targetIdx !== fromIdx) {
+          const [item] = droppedCards.splice(fromIdx, 1);
+          droppedCards.splice(targetIdx, 0, item);
+          trackEvent("reorder_cards");
+          renderDropPreview();
+          updateSizeInfo();
+          recordHistory();
+        }
       }
     } else {
       // 新規ドロップ
@@ -1418,6 +1492,7 @@ function createPreviewCard(cardData, idx) {
     droppedCards.splice(idx, 1);
     trackEvent("remove_card", { remaining_cards: droppedCards.length });
     renderDropPreview(); updateSizeInfo();
+    recordHistory();
   };
 
   const currentCardData = droppedCards[idx];
@@ -1426,12 +1501,14 @@ function createPreviewCard(cardData, idx) {
     currentCardData.rotation = (currentCardData.rotation - 90 + 360) % 360;
     trackEvent("rotate_card", { direction: "left", rotation: currentCardData.rotation });
     renderDropPreview(); updateSizeInfo();
+    recordHistory();
   };
   card.querySelector(".rotate-r").onclick = (e) => {
     e.stopPropagation();
     currentCardData.rotation = (currentCardData.rotation + 90) % 360;
     trackEvent("rotate_card", { direction: "right", rotation: currentCardData.rotation });
     renderDropPreview(); updateSizeInfo();
+    recordHistory();
   };
 
   return card;
@@ -1666,6 +1743,51 @@ ui.clearBtn.addEventListener("click", async () => {
   trackEvent("clear_canvas");
   renderDropPreview();
   updateSizeInfo();
+  recordHistory();
+});
+
+// Undo / Redo ボタンとキーボードショートカット
+if (ui.undoBtn) {
+  ui.undoBtn.addEventListener("click", () => undo());
+}
+if (ui.redoBtn) {
+  ui.redoBtn.addEventListener("click", () => redo());
+}
+updateHistoryButtons();
+
+function isEditableTarget(el) {
+  if (!el || typeof el !== "object") return false;
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === "function" && el.closest('[contenteditable="true"], [contenteditable=""]')) {
+    return true;
+  }
+  return false;
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.altKey || !(e.ctrlKey || e.metaKey)) return;
+  if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+
+  const confirmModal = document.getElementById("confirmModal");
+  if (
+    (ui.infoModal && ui.infoModal.classList.contains("show")) ||
+    (confirmModal && confirmModal.classList.contains("show"))
+  ) {
+    return;
+  }
+
+  const key = (e.key || "").toLowerCase();
+  if (key === "z" && !e.shiftKey) {
+    if (undo()) {
+      e.preventDefault();
+    }
+  } else if ((key === "z" && e.shiftKey) || (key === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey)) {
+    if (redo()) {
+      e.preventDefault();
+    }
+  }
 });
 
 
