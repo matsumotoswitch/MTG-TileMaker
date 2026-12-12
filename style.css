@@ -254,6 +254,26 @@ select {
   gap: 8px;
 }
 
+.size-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#copyListBtn {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11px;
+  color: #ccc;
+  background: transparent;
+  border: 1px solid #777;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#copyListBtn:hover:not(:disabled) { color: #fff; border-color: #fff; }
+#copyListBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+
 #sizeInfo {
   position: relative;
   right: 2px;

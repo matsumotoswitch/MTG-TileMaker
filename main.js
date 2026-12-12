@@ -30,6 +30,8 @@ const MAX_CANVAS_DIMENSION = 16384;
 const MAX_CANVAS_AREA = 100000000;
 // Undo/Redo履歴の最大保持件数
 const MAX_HISTORY = 50;
+// メタデータ文字列の最大長
+const META_MAX_LENGTH = 200;
 
 const ui = {
   results: document.getElementById("results"),
@@ -47,6 +49,7 @@ const ui = {
   redoBtn: document.getElementById("redoBtn"),
   clearBtn: document.getElementById("clearBtn"),
   sizeInfo: document.getElementById("sizeInfo"),
+  copyListBtn: document.getElementById("copyListBtn"),
   settings: {
     columns: document.getElementById("columns"),
     cardWidth: document.getElementById("cardWidth"),
@@ -607,6 +610,91 @@ ui.searchBtn.addEventListener("click", async () => {
   }
 });
 
+/**
+ * 検索結果のカード（と対象の面）から配置用メタデータを作成する
+ * @param {Object} card Scryfallのカードオブジェクト
+ * @param {Object|null} face 両面カードの対象面（通常カードは null）
+ * @param {number} faceIndex 面番号（通常カードは -1）
+ * @returns {Object}
+ */
+function buildCardMeta(card, face, faceIndex) {
+  const src = face || card;
+  return {
+    source: "scryfall",
+    name: src.printed_name || src.name || card.printed_name || card.name || "",
+    englishName: src.name || card.name || "",
+    set: card.set || "",
+    setName: card.set_name || "",
+    collectorNumber: card.collector_number || "",
+    lang: card.lang || "",
+    faceIndex: faceIndex,
+    scryfallId: card.id || "",
+    oracleId: card.oracle_id || (face && face.oracle_id) || "",
+    scryfallUri: card.scryfall_uri || ""
+  };
+}
+
+/**
+ * ローカル画像用のメタデータを作成する
+ * @param {string} [name]
+ * @returns {Object}
+ */
+function buildLocalMeta(name = "") {
+  return {
+    source: "local",
+    name: name,
+    englishName: "",
+    set: "",
+    setName: "",
+    collectorNumber: "",
+    lang: "",
+    faceIndex: -1,
+    scryfallId: "",
+    oracleId: "",
+    scryfallUri: ""
+  };
+}
+
+/**
+ * 外部入力のメタデータを検証・正規化する（文字列は200文字で切り詰め、不正時は空メタデータ）
+ * @param {*} meta
+ * @returns {Object}
+ */
+function sanitizeMeta(meta) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    return buildLocalMeta("");
+  }
+  const str = (v) => (typeof v === "string" ? v.slice(0, META_MAX_LENGTH) : "");
+  return {
+    source: meta.source === "scryfall" ? "scryfall" : "local",
+    name: str(meta.name),
+    englishName: str(meta.englishName),
+    set: str(meta.set),
+    setName: str(meta.setName),
+    collectorNumber: str(meta.collectorNumber),
+    lang: str(meta.lang),
+    faceIndex: Number.isInteger(meta.faceIndex) ? meta.faceIndex : -1,
+    scryfallId: str(meta.scryfallId),
+    oracleId: str(meta.oracleId),
+    scryfallUri: str(meta.scryfallUri)
+  };
+}
+
+/**
+ * メタデータから表示用文字列を作る（例: 稲妻 (M10) 146 [ja]）。名前が空なら空文字
+ * @param {Object|null|undefined} meta
+ * @returns {string}
+ */
+function formatCardLabel(meta) {
+  if (!meta || typeof meta.name !== "string" || !meta.name) return "";
+  if (meta.source !== "scryfall") return meta.name;
+  let label = meta.name;
+  if (meta.set) label += ` (${meta.set.toUpperCase()})`;
+  if (meta.collectorNumber) label += ` ${meta.collectorNumber}`;
+  if (meta.lang) label += ` [${meta.lang}]`;
+  return label;
+}
+
 // 検索結果のカード要素を作成し、DOMに追加する
 function addCardResult(card, query = null, generation = searchGeneration) {
   const targets = [];
@@ -621,7 +709,8 @@ function addCardResult(card, query = null, generation = searchGeneration) {
           fullUrl: urls.fullUrl,
           thumbUrl: urls.thumbUrl,
           displayName: face.printed_name || face.name,
-          faceIndex: card.card_faces.indexOf(face)
+          faceIndex: card.card_faces.indexOf(face),
+          meta: buildCardMeta(card, face, card.card_faces.indexOf(face))
         });
       }
     });
@@ -635,7 +724,8 @@ function addCardResult(card, query = null, generation = searchGeneration) {
         fullUrl: urls.fullUrl,
         thumbUrl: urls.thumbUrl,
         displayName: card.printed_name || card.name,
-        faceIndex: -1
+        faceIndex: -1,
+        meta: buildCardMeta(card, null, -1)
       });
     }
   }
@@ -766,7 +856,7 @@ function createSearchResultCard(target, card) {
       return;
     }
     e.dataTransfer.setData("application/json", JSON.stringify({
-      url: target.fullUrl, w, h
+      url: target.fullUrl, w, h, meta: target.meta
     }));
   });
 
@@ -812,7 +902,8 @@ function setupLanguageButtons(el, card, target, generation = searchGeneration) {
         langs[p.lang] = {
           fullUrl: pUrls.fullUrl,
           thumbUrl: pUrls.thumbUrl,
-          name: pName
+          name: pName,
+          id: p.id || ""
         };
       }
     });
@@ -966,6 +1057,11 @@ function renderLangButtons(el, langs, initialLang, target) {
         target.fullUrl = item.fullUrl;
         target.thumbUrl = item.thumbUrl;
         target.displayName = item.name;
+        if (target.meta) {
+          target.meta.name = item.name;
+          target.meta.lang = lang;
+          target.meta.scryfallId = item.id || "";
+        }
 
         const nameEl = el.querySelector(".name");
         if (nameEl) {
@@ -1012,7 +1108,7 @@ function renderLangButtons(el, langs, initialLang, target) {
  * @returns {Array<Object>}
  */
 function cloneCardsSnapshot(cards) {
-  return cards.map(card => ({ ...card }));
+  return cards.map(card => ({ ...card, meta: card.meta ? { ...card.meta } : card.meta }));
 }
 
 /**
@@ -1082,7 +1178,10 @@ function addDroppedCard(data, insertAt = null, method = "drop_canvas") {
   }
 
   const cardRatio = cardH / cardW;
-  const cardItem = { url: data.url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio };
+  const cardItem = {
+    url: data.url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio,
+    meta: sanitizeMeta(data.meta)
+  };
   if (insertAt !== null && insertAt >= 0 && insertAt <= droppedCards.length) {
     droppedCards.splice(insertAt, 0, cardItem);
   } else {
@@ -1175,7 +1274,10 @@ async function handleFiles(files, insertAt = null) {
       }
       const cardRatio = cardH / cardW;
 
-      addedItems.push({ url: processedUrl, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
+      addedItems.push({
+        url: processedUrl, rotation: 0, w: cardW, h: cardH, ratio: cardRatio,
+        meta: sanitizeMeta(buildLocalMeta(file.name || ""))
+      });
       addedCount++;
     } catch (err) {
       failedCount++;
@@ -1339,7 +1441,7 @@ function calculateLayout() {
       const h = Math.round(isRotated ? cardWidth : cardWidth * cardRatio);
       rowW += w;
       rowH = Math.max(rowH, h);
-      return { w, h, rotation: card.rotation, url: card.url, ratio: cardRatio };
+      return { w, h, rotation: card.rotation, url: card.url, ratio: cardRatio, meta: card.meta };
     });
     rowW += Math.max(0, items.length - 1) * gap;
     maxWidth = Math.max(maxWidth, rowW);
@@ -1418,6 +1520,11 @@ function createPreviewCard(cardData, idx) {
 
   const img = card.querySelector(".preview-img");
   img.src = cardData.url;
+  const metaLabel = formatCardLabel(cardData.meta);
+  if (metaLabel) {
+    card.title = metaLabel;
+    img.alt = metaLabel;
+  }
   img.style.width = imgW + "px";
   img.style.height = imgH + "px";
   img.style.transform = imgTransform;
@@ -1791,8 +1898,37 @@ window.addEventListener("keydown", (e) => {
 });
 
 
+// 配置リストをコピーするボタン
+if (ui.copyListBtn) {
+  ui.copyListBtn.addEventListener("click", async () => {
+    if (droppedCards.length === 0) return;
+    const text = droppedCards
+      .map((c, i) => `${i + 1}. ${formatCardLabel(c.meta)}`.trimEnd())
+      .join("\n");
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(text);
+      const original = "配置リストをコピー";
+      ui.copyListBtn.textContent = "コピーしました";
+      setTimeout(() => { ui.copyListBtn.textContent = original; }, 1500);
+    } catch (err) {
+      console.warn("配置リストのコピーに失敗:", err);
+      await showCustomModal({
+        title: "コピー失敗",
+        message: "クリップボードにコピーできませんでした。",
+        okText: "閉じる",
+        cancelText: null,
+        isDanger: false
+      });
+    }
+  });
+}
+
 // 出力予定サイズの情報を更新して表示する
 function updateSizeInfo() {
+  if (ui.copyListBtn) ui.copyListBtn.disabled = droppedCards.length === 0;
   const layout = calculateLayout();
   if (!layout) {
     ui.sizeInfo.textContent = "出力予定: ―";
