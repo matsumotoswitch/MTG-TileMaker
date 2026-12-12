@@ -251,8 +251,13 @@ select {
 }
 .search-message.loading,
 .search-message.empty,
-.search-message.error {
+.search-message.error,
+.search-message.truncated {
   color: #ccc;
+}
+.search-message.truncated {
+  font-size: 13px;
+  margin: 8px 10px 8px 0;
 }
 
 .results, #dropArea {
@@ -302,6 +307,21 @@ select {
 }
 
 .card-item:active { cursor: grabbing; }
+
+.card-item[draggable="false"],
+.card-item[draggable="false"]:active {
+  cursor: default;
+}
+
+.card-item.is-broken {
+  min-height: 120px;
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.card-item.is-broken .card-img {
+  opacity: 0.2;
+}
 
 /* カード内の要素がドラッグイベントを遮断しないように徹底 */
 .card-item * {
@@ -793,6 +813,11 @@ select {
   font-size: 14px;
 }
 .modal-content h3 { margin-top: 0; color: #ffd700; }
+.modal-content .app-version {
+  margin: -8px 0 12px 0;
+  font-size: 12px;
+  color: #999;
+}
 .modal-content p { font-size: 13px; color: #ccc; }
 .modal-content a { color: #ffd700; text-decoration: none; }
 .modal-content a:hover { text-decoration: underline; }

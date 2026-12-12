@@ -13,6 +13,21 @@ const getRandomDelay = () => Math.floor(Math.random() * 51) + 100;
 const SESSION_TS = Date.now();
 // ページネーションの安全上限（無限ループ防止）
 const MAX_PAGES = 20;
+// 検索結果の表示上限
+const MAX_SEARCH_RESULTS = 300;
+// APIリクエストのタイムアウト(ms)
+const API_TIMEOUT_MS = 10000;
+// 画像読み込みのタイムアウト(ms)
+const IMAGE_LOAD_TIMEOUT_MS = 15000;
+// レート制限(429)の最大リトライ回数
+const MAX_RATE_LIMIT_RETRIES = 3;
+// 一時エラー（ネットワーク・タイムアウト・5xx）の最大リトライ回数
+const MAX_API_RETRIES = 2;
+// カード画像の既定アスペクト比（高さ / 幅）
+const DEFAULT_CARD_RATIO = 680 / 488;
+// 出力Canvasのサイズ上限
+const MAX_CANVAS_DIMENSION = 16384;
+const MAX_CANVAS_AREA = 100000000;
 
 const ui = {
   results: document.getElementById("results"),
@@ -22,6 +37,7 @@ const ui = {
   generateBtn: document.getElementById("generateBtn"),
   infoBtn: document.getElementById("infoBtn"),
   infoModal: document.getElementById("infoModal"),
+  appVersion: document.getElementById("appVersion"),
   closeModalBtn: document.getElementById("closeModalBtn"),
   uploadBtn: document.getElementById("uploadBtn"),
   fileInput: document.getElementById("fileInput"),
@@ -39,10 +55,14 @@ const ui = {
 // ----------------------------------------------------------------------------
 // 2. 状態管理
 // ----------------------------------------------------------------------------
-// ドロップされたカードのリスト。回転状態もここで管理する
-let droppedCards = []; // Array<{ url: string, rotation: number }>
-// 最初にドロップされた画像のサイズを基準とし、以降の画像のアスペクト比計算に使用する
-let baseImageSize = null; // { w: number, h: number }
+// ドロップされたカードのリスト。回転状態・サイズ比もここで管理する
+let droppedCards = []; // Array<{ url: string, rotation: number, w: number, h: number, ratio: number }>
+// 検索リクエストの世代管理（古い検索結果の上書き防止）
+let searchGeneration = 0;
+let isSearching = false;
+// 他言語版遅延取得用のIntersectionObserver
+let langObserver = null;
+const langObserverTasks = new WeakMap();
 
 // ----------------------------------------------------------------------------
 // 3. ユーティリティ関数
@@ -65,6 +85,20 @@ function trackEvent(eventName, params = {}) {
 
 
 /**
+ * 数値入力を整数としてパースし、指定範囲にクランプする
+ * @param {string|number} value
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ * @returns {number}
+ */
+function clampInt(value, fallback, min, max) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+/**
  * 検索クエリに日本語が含まれているか判定し、Scryfallのlangパラメータを決定する
  * @param {string} query
  * @returns {'ja' | 'en'}
@@ -84,69 +118,145 @@ function normalizeForCompare(str) {
 }
 
 /**
- * カードオブジェクトから画像URLを取得
+ * image_uris オブジェクトから高解像度URLと表示用サムネイルURLを取り出す
+ * @param {Object|null|undefined} uris
+ * @returns {{ fullUrl: string, thumbUrl: string } | null}
+ */
+function imageUrlsFromUris(uris) {
+  if (!uris) return null;
+  const fullUrl = uris.png || uris.normal || uris.small || "";
+  const thumbUrl = uris.normal || uris.small || uris.png || "";
+  if (!fullUrl && !thumbUrl) return null;
+  return {
+    fullUrl: fullUrl || thumbUrl,
+    thumbUrl: thumbUrl || fullUrl
+  };
+}
+
+/**
+ * 両面カードから検索クエリに一致する面を優先度順で抽出する
+ * @param {Object} card
+ * @param {string|null} query
+ * @returns {Array<Object>}
+ */
+function getMatchedFaces(card, query) {
+  if (!query || !card.card_faces || card.card_faces.length <= 1) return [];
+  const normQ = normalizeForCompare(query);
+  if (!normQ) return [];
+
+  const matchedFaces = card.card_faces.filter(face => {
+    const n = normalizeForCompare(face.name);
+    const pn = normalizeForCompare(face.printed_name);
+    return (n && n.includes(normQ)) || (pn && pn.includes(normQ));
+  });
+
+  if (matchedFaces.length > 1) {
+    // 完全一致 > 前方一致 > 部分一致 の順で優先度を決定
+    const getScore = (f) => {
+      const n = normalizeForCompare(f.name);
+      const pn = normalizeForCompare(f.printed_name);
+      if (n === normQ || pn === normQ) return 0; // 完全一致
+      if (n.startsWith(normQ) || pn.startsWith(normQ)) return 1; // 前方一致
+      return 2; // 部分一致
+    };
+    matchedFaces.sort((a, b) => getScore(a) - getScore(b));
+  }
+
+  return matchedFaces;
+}
+
+/**
+ * カードオブジェクトから画像URL（高解像度・サムネイル）を取得
  * 両面カードの場合、検索クエリに一致する面を優先して返すロジックを含む
  * @param {Object} card Scryfall APIから返却されたカードオブジェクト
  * @param {string|null} query 検索クエリ
- * @returns {string} 画像URL
+ * @returns {{ fullUrl: string, thumbUrl: string } | null}
  */
-function getCardImageUrl(card, query = null) {
-  // 両面カードかつクエリがある場合、名前にマッチする面を探索
-  if (query && card.card_faces && card.card_faces.length > 1) {
-    const normQ = normalizeForCompare(query);
-    const matchedFaces = card.card_faces.filter(face => {
-      const n = normalizeForCompare(face.name);
-      const pn = normalizeForCompare(face.printed_name);
-      return (n && n.includes(normQ)) || (pn && pn.includes(normQ));
-    });
-
-    if (matchedFaces.length > 0) {
-      // 完全一致 > 前方一致 > 部分一致 の順で優先度を決定
-      matchedFaces.sort((a, b) => {
-        const getScore = (f) => {
-          const n = normalizeForCompare(f.name);
-          const pn = normalizeForCompare(f.printed_name);
-          if (n === normQ || pn === normQ) return 0; // 完全一致
-          if (n.startsWith(normQ) || pn.startsWith(normQ)) return 1; // 前方一致
-          return 2; // 部分一致
-        };
-        return getScore(a) - getScore(b);
-      });
-
-      const bestFace = matchedFaces[0];
-      if (bestFace.image_uris) {
-        return bestFace.image_uris.png || bestFace.image_uris.normal;
-      }
-    }
+function getCardImageUrls(card, query = null) {
+  const matchedFaces = getMatchedFaces(card, query);
+  if (matchedFaces.length > 0) {
+    const urls = imageUrlsFromUris(matchedFaces[0].image_uris);
+    if (urls) return urls;
   }
 
   // 通常カードまたはフォールバック
   if (card.image_uris) {
-    return card.image_uris.png || card.image_uris.normal;
-  } else if (card.card_faces && card.card_faces[0].image_uris) {
-    return card.card_faces[0].image_uris.png || card.card_faces[0].image_uris.normal;
+    const urls = imageUrlsFromUris(card.image_uris);
+    if (urls) return urls;
+  } else if (card.card_faces && card.card_faces[0] && card.card_faces[0].image_uris) {
+    const urls = imageUrlsFromUris(card.card_faces[0].image_uris);
+    if (urls) return urls;
   }
-  return "";
+  return null;
 }
 
 /**
- * 画像をロードし、Canvasで操作可能にするためにCORS設定を行う
+ * 画像をロードし、Canvasで操作可能にするためにCORS設定を行う（タイムアウト付き）
  * @param {string} url
+ * @param {number} [timeoutMs=IMAGE_LOAD_TIMEOUT_MS]
  * @returns {Promise<HTMLImageElement>}
  */
-function loadImage(url) {
+function loadImage(url, timeoutMs = IMAGE_LOAD_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    let settled = false;
+
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+      reject(new Error(`画像の読み込みがタイムアウトしました: ${url}`));
+    }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timerId);
+      img.onload = null;
+      img.onerror = null;
+    };
+
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(img);
+    };
+
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`画像の読み込みに失敗: ${url}`));
+    };
+
     if (url.startsWith("data:")) {
       img.src = url;
     } else {
       img.crossOrigin = "anonymous";
       // ブラウザキャッシュがCORSヘッダーを含まない場合があるため、セッション単位のタイムスタンプでキャッシュを回避
-      img.src = url + (url.includes('?') ? '&' : '?') + "t=" + SESSION_TS;
+      img.src = url + (url.includes("?") ? "&" : "?") + "t=" + SESSION_TS;
     }
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`画像の読み込みに失敗: ${url}`));
   });
+}
+
+/**
+ * Retry-After ヘッダをミリ秒に変換し、1〜10秒にクランプする
+ * @param {string|null} headerValue
+ * @returns {number|null}
+ */
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) {
+    return Math.min(10000, Math.max(1000, Math.round(seconds * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(10000, Math.max(1000, dateMs - Date.now()));
+  }
+  return null;
 }
 
 // ----------------------------------------------------------------------------
@@ -155,7 +265,8 @@ function loadImage(url) {
 // APIリクエストを直列化して実行するためのキュー
 const apiQueue = [];
 let isApiProcessing = false;
-// 他言語版カード一覧のレスポンスキャッシュ（重複フェッチ防止）
+let activeApiRequest = null;
+// 他言語版カード一覧のPromiseキャッシュ（重複フェッチ防止）
 const printsCache = new Map();
 
 /**
@@ -165,6 +276,10 @@ function clearApiQueue() {
   while (apiQueue.length > 0) {
     const item = apiQueue.shift();
     item.reject(new Error("Canceled by new search"));
+  }
+  if (activeApiRequest) {
+    activeApiRequest.canceled = true;
+    activeApiRequest.controller.abort();
   }
 }
 
@@ -176,7 +291,7 @@ function clearApiQueue() {
  */
 function fetchScryfall(url, priority = false) {
   return new Promise((resolve, reject) => {
-    const item = { url, resolve, reject, retries: 0 };
+    const item = { url, resolve, reject, retries: 0, rateLimitRetries: 0 };
     if (priority) {
       apiQueue.unshift(item);
     } else {
@@ -197,31 +312,71 @@ async function processApiQueue() {
     while (apiQueue.length > 0) {
       const item = apiQueue.shift();
       const { url, resolve, reject } = item;
+      const controller = new AbortController();
+      const reqState = { controller, canceled: false, timedOut: false };
+      activeApiRequest = reqState;
+      const timeoutId = setTimeout(() => {
+        reqState.timedOut = true;
+        controller.abort();
+      }, API_TIMEOUT_MS);
+
       try {
-        const res = await fetch(url);
-        // レート制限(429)の場合はリトライ
+        const res = await fetch(url, { signal: controller.signal });
+        // レート制限(429)の場合は上限まで指数バックオフまたはRetry-Afterでリトライ
         if (res.status === 429) {
-          apiQueue.unshift(item);
-          await new Promise(r => setTimeout(r, 1200));
-          continue;
+          if (item.rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+            const retryAfterMs = parseRetryAfterMs(res.headers.get("Retry-After"));
+            const waitMs = retryAfterMs ?? (1200 * Math.pow(2, item.rateLimitRetries));
+            item.rateLimitRetries++;
+            apiQueue.unshift(item);
+            clearTimeout(timeoutId);
+            activeApiRequest = null;
+            await new Promise(r => setTimeout(r, waitMs));
+            continue;
+          }
+          const rateErr = new Error("API Error: 429 (Rate limit exceeded)");
+          rateErr.retryable = false;
+          throw rateErr;
         }
         // 404 (Not Found) の場合は検索結果0件として正常に空データを返す
         if (res.status === 404) {
           resolve({ data: [], has_more: false });
           continue;
         }
-        if (!res.ok) throw new Error(`API Error: ${res.status}`);
+        if (res.status >= 500) {
+          const serverErr = new Error(`API Error: ${res.status}`);
+          serverErr.retryable = true;
+          throw serverErr;
+        }
+        if (!res.ok) {
+          // 429・404以外の4xx（クエリ構文エラー等）はリトライせず即エラー
+          const clientErr = new Error(`API Error: ${res.status}`);
+          clientErr.retryable = false;
+          throw clientErr;
+        }
         const data = await res.json();
         resolve(data);
       } catch (e) {
-        // ネットワーク一時エラーの場合は最大2回リトライ
-        if (item.retries < 2 && e.message !== "Canceled by new search") {
+        if (reqState.canceled) {
+          reject(new Error("Canceled by new search"));
+          continue;
+        }
+        const isRetryable = reqState.timedOut || e.retryable === true || (e.retryable !== false && !(e instanceof SyntaxError));
+        // ネットワークエラー・タイムアウト・5xxのみ最大2回リトライ
+        if (isRetryable && item.retries < MAX_API_RETRIES) {
           item.retries++;
           apiQueue.unshift(item);
+          clearTimeout(timeoutId);
+          activeApiRequest = null;
           await new Promise(r => setTimeout(r, 800));
           continue;
         }
-        reject(e);
+        reject(reqState.timedOut ? new Error("API Request Timeout") : e);
+      } finally {
+        clearTimeout(timeoutId);
+        if (activeApiRequest === reqState) {
+          activeApiRequest = null;
+        }
       }
       await new Promise(r => setTimeout(r, getRandomDelay()));
     }
@@ -236,32 +391,111 @@ ui.searchInput.addEventListener("keydown", (e) => {
 });
 
 /**
- * Scryfallクエリを実行し、最大MAX_PAGESまでページネーションを辿って全カードを取得する
- * @param {string} q
- * @returns {Promise<Array<Object>>}
+ * 他言語版遅延取得用のIntersectionObserverをリセットして再作成する
+ * @param {number} generation
  */
-async function fetchCardsByQuery(q) {
+function resetLangObserver(generation) {
+  if (langObserver) {
+    langObserver.disconnect();
+    langObserver = null;
+  }
+  if (typeof window.IntersectionObserver !== "function") return;
+
+  langObserver = new IntersectionObserver((entries, observer) => {
+    if (generation !== searchGeneration) {
+      observer.disconnect();
+      return;
+    }
+    entries.forEach(entry => {
+      if (!entry.isIntersecting) return;
+      const el = entry.target;
+      observer.unobserve(el);
+      const task = langObserverTasks.get(el);
+      if (task) {
+        langObserverTasks.delete(el);
+        setupLanguageButtons(el, task.card, task.target, generation);
+      }
+    });
+  }, {
+    root: ui.results,
+    rootMargin: "200px"
+  });
+}
+
+/**
+ * Scryfallクエリを実行し、最大MAX_PAGESまたはMAX_SEARCH_RESULTSまでページネーションを辿って取得する
+ * 古い検索世代になった場合は null を返す
+ * @param {string} q
+ * @param {() => boolean} [isCurrent]
+ * @returns {Promise<{ cards: Array<Object>, truncated: boolean } | null>}
+ */
+async function fetchCardsByQuery(q, isCurrent = () => true) {
   let url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints&order=name`;
-  let cards = [];
+  const cards = [];
   let pageCount = 0;
+  let truncated = false;
+
   while (url && pageCount < MAX_PAGES) {
+    if (!isCurrent()) return null;
     const data = await fetchScryfall(url, true);
-    if (!data.data) break;
-    cards = cards.concat(data.data);
-    url = data.has_more ? data.next_page : null;
+    if (!isCurrent()) return null;
+    if (!data || !Array.isArray(data.data)) break;
+
+    for (const card of data.data) {
+      if (cards.length >= MAX_SEARCH_RESULTS) {
+        truncated = true;
+        break;
+      }
+      cards.push(card);
+    }
+
+    if (truncated) break;
+
+    if (data.has_more && data.next_page) {
+      if (cards.length >= MAX_SEARCH_RESULTS) {
+        truncated = true;
+        break;
+      }
+      url = data.next_page;
+    } else {
+      url = null;
+    }
     pageCount++;
   }
-  return cards;
+
+  if (url && pageCount >= MAX_PAGES) {
+    truncated = true;
+  }
+
+  return { cards, truncated };
 }
 
 // 検索ボタンクリック時の処理
 ui.searchBtn.addEventListener("click", async () => {
   const query = ui.searchInput.value.trim();
   const match = document.querySelector('input[name="match"]:checked').value;
-  if (!query) return;
 
-  // 新しい検索を行うため、前の検索でキューに溜まっている未処理の他言語版リクエストを破棄
+  // 空欄検索は進行中の検索キャンセルとして扱い、「検索中...」表示だけ消す
+  if (!query) {
+    if (isSearching) {
+      searchGeneration++;
+      isSearching = false;
+      clearApiQueue();
+    }
+    ui.results.querySelectorAll(".search-message.loading").forEach(el => el.remove());
+    return;
+  }
+
+  const currentGen = ++searchGeneration;
+  const isCurrent = () => currentGen === searchGeneration;
+  isSearching = true;
+
+  // 新しい検索を行うため、前の検索の未処理リクエストと監視を破棄
   clearApiQueue();
+  if (langObserver) {
+    langObserver.disconnect();
+    langObserver = null;
+  }
 
   const lang = detectLang(query);
   trackEvent("search", {
@@ -282,17 +516,22 @@ ui.searchBtn.addEventListener("click", async () => {
 
   try {
     let allCards = [];
+    let truncated = false;
 
     if (match === "exact") {
       // 1. 完全一致構文 !"..." で検索（スペースや記号を含むカード名に対応）
-      allCards = await fetchCardsByQuery(`!"${normalized}" lang:${lang}`);
+      const res = await fetchCardsByQuery(`!"${normalized}" lang:${lang}`, isCurrent);
+      if (!res || !isCurrent()) return;
+      allCards = res.cards;
+      truncated = res.truncated;
 
       // 2. 0件の場合（「召喚：アニマ」などコロン等の記号を含みScryfallの完全一致インデックスが効かない場合）、
       // フレーズ検索で候補を取得し、クライアント側で完全一致判定を行う
       if (allCards.length === 0) {
-        const candidates = await fetchCardsByQuery(`"${normalized}" lang:${lang}`);
+        const candRes = await fetchCardsByQuery(`"${normalized}" lang:${lang}`, isCurrent);
+        if (!candRes || !isCurrent()) return;
         const normCompare = normalizeForCompare(normalized);
-        allCards = candidates.filter(card => {
+        allCards = candRes.cards.filter(card => {
           const pn = normalizeForCompare(card.printed_name);
           const n = normalizeForCompare(card.name);
           if (pn === normCompare || n === normCompare) return true;
@@ -305,21 +544,30 @@ ui.searchBtn.addEventListener("click", async () => {
           }
           return false;
         });
+        truncated = allCards.length > 0 && candRes.truncated;
       }
     } else {
       // 部分一致:
       // 1. コロンや記号がScryfallの構文エラーにならないようダブルクォーテーションで囲んでフレーズ検索
-      allCards = await fetchCardsByQuery(`"${normalized}" lang:${lang}`);
+      const res = await fetchCardsByQuery(`"${normalized}" lang:${lang}`, isCurrent);
+      if (!res || !isCurrent()) return;
+      allCards = res.cards;
+      truncated = res.truncated;
 
       // 2. 0件かつスペース区切りが含まれる場合、各単語のAND検索にフォールバック
       if (allCards.length === 0 && /\s+/.test(normalized)) {
         const words = normalized.split(/\s+/).filter(Boolean);
         if (words.length > 1) {
           const wordsQ = words.map(w => `"${w}"`).join(' ') + ` lang:${lang}`;
-          allCards = await fetchCardsByQuery(wordsQ);
+          const wordsRes = await fetchCardsByQuery(wordsQ, isCurrent);
+          if (!wordsRes || !isCurrent()) return;
+          allCards = wordsRes.cards;
+          truncated = wordsRes.truncated;
         }
       }
     }
+
+    if (!isCurrent()) return;
 
     ui.results.innerHTML = "";
 
@@ -329,49 +577,56 @@ ui.searchBtn.addEventListener("click", async () => {
       return;
     }
 
+    resetLangObserver(currentGen);
+
     allCards.forEach(card => {
-      addCardResult(card, normalized);
+      addCardResult(card, normalized, currentGen);
     });
+
+    if (truncated) {
+      const note = document.createElement("p");
+      note.className = "search-message truncated";
+      note.textContent = `結果が多いため、最初の${MAX_SEARCH_RESULTS}件まで表示しています。検索語を絞り込んでください。`;
+      ui.results.appendChild(note);
+    }
   } catch (e) {
-    if (e.message !== "Canceled by new search") {
-      console.error("Search failed:", e);
-      ui.results.innerHTML = "<p class='search-message error'>検索エラーが発生しました</p>";
+    if (!isCurrent() || e.message === "Canceled by new search") return;
+    console.error("Search failed:", e);
+    ui.results.innerHTML = "<p class='search-message error'>検索エラーが発生しました</p>";
+  } finally {
+    if (isCurrent()) {
+      isSearching = false;
     }
   }
 });
 
 // 検索結果のカード要素を作成し、DOMに追加する
-function addCardResult(card, query = null) {
+function addCardResult(card, query = null, generation = searchGeneration) {
   const targets = [];
 
   // 両面カードの場合、クエリにヒットした面を個別に抽出してリスト化
-  if (query && card.card_faces && card.card_faces.length > 1) {
-    const normQ = normalizeForCompare(query);
-    const matchedFaces = card.card_faces.filter(face => {
-      const n = normalizeForCompare(face.name);
-      const pn = normalizeForCompare(face.printed_name);
-      return (n && n.includes(normQ)) || (pn && pn.includes(normQ));
+  const matchedFaces = getMatchedFaces(card, query);
+  if (matchedFaces.length > 0) {
+    matchedFaces.forEach(face => {
+      const urls = imageUrlsFromUris(face.image_uris);
+      if (urls) {
+        targets.push({
+          fullUrl: urls.fullUrl,
+          thumbUrl: urls.thumbUrl,
+          displayName: face.printed_name || face.name,
+          faceIndex: card.card_faces.indexOf(face)
+        });
+      }
     });
-
-    if (matchedFaces.length > 0) {
-      matchedFaces.forEach(face => {
-        if (face.image_uris) {
-          targets.push({
-            imgUrl: face.image_uris.png || face.image_uris.normal,
-            displayName: face.printed_name || face.name,
-            faceIndex: card.card_faces.indexOf(face)
-          });
-        }
-      });
-    }
   }
 
   // 通常カード、または特定の面マッチがない場合のフォールバック
   if (targets.length === 0) {
-    const imgUrl = getCardImageUrl(card, query);
-    if (imgUrl) {
+    const urls = getCardImageUrls(card, query);
+    if (urls) {
       targets.push({
-        imgUrl: imgUrl,
+        fullUrl: urls.fullUrl,
+        thumbUrl: urls.thumbUrl,
         displayName: card.printed_name || card.name,
         faceIndex: -1
       });
@@ -381,7 +636,12 @@ function addCardResult(card, query = null) {
   targets.forEach(target => {
     const el = createSearchResultCard(target, card);
     ui.results.appendChild(el);
-    setupLanguageButtons(el, card, target);
+    if (langObserver) {
+      langObserverTasks.set(el, { card, target });
+      langObserver.observe(el);
+    } else {
+      setupLanguageButtons(el, card, target, generation);
+    }
   });
 }
 
@@ -393,9 +653,12 @@ function createSearchResultCard(target, card) {
   const template = document.getElementById("search-result-template");
   const clone = template.content.cloneNode(true);
   const el = clone.querySelector(".card-item");
+  el.draggable = false;
 
   const img = el.querySelector(".card-img");
-  img.src = target.imgUrl;
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.alt = target.displayName;
 
   el.querySelector(".gatherer-link").href = gathererUrl;
   el.querySelector(".scryfall-link").href = card.scryfall_uri;
@@ -410,6 +673,10 @@ function createSearchResultCard(target, card) {
   const copyBtn = el.querySelector(".copy-btn");
   copyBtn.addEventListener("click", (e) => {
     e.stopPropagation();
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      console.warn("クリップボードAPIが利用できません。");
+      return;
+    }
     navigator.clipboard.writeText(target.displayName).then(() => {
       // ツールチップ要素を作成して表示
       const tooltip = document.createElement('div');
@@ -448,17 +715,50 @@ function createSearchResultCard(target, card) {
     }).catch(err => console.error("コピー失敗:", err));
   });
 
-  // 画像本来のサイズを取得し、オーバーレイに表示
-  img.onload = () => {
-    el.dataset.w = img.naturalWidth;
-    el.dataset.h = img.naturalHeight;
+  // 画像本来のサイズを取得してオーバーレイに表示し、完了後にドラッグを有効化
+  const markImageLoaded = () => {
+    if (!img.naturalWidth || !img.naturalHeight) return;
+    el.dataset.w = String(img.naturalWidth);
+    el.dataset.h = String(img.naturalHeight);
     el.querySelector(".size").textContent = `${img.naturalWidth}×${img.naturalHeight}px`;
+    el.classList.remove("is-broken");
+    if (!el.classList.contains("is-loading")) {
+      el.draggable = true;
+    }
   };
 
-  // ドロップ先に渡すデータ。言語切り替え後のURLに対応するため img.src を使用
+  img.onload = markImageLoaded;
+  img.onerror = () => {
+    el.draggable = false;
+    delete el.dataset.w;
+    delete el.dataset.h;
+    el.classList.add("is-broken");
+    el.querySelector(".size").textContent = "画像を読み込めませんでした";
+  };
+
+  // ハンドラ登録後に表示用サムネイルURLを設定
+  img.src = target.thumbUrl;
+  if (img.complete && img.naturalWidth > 0) {
+    markImageLoaded();
+  }
+
+  // ドロップ先に渡すデータ。実寸未取得時はドラッグを抑止し、高解像度URLを渡す
   el.addEventListener("dragstart", (e) => {
+    const w = Number(el.dataset.w);
+    const h = Number(el.dataset.h);
+    if (
+      !el.draggable ||
+      el.classList.contains("is-loading") ||
+      el.classList.contains("is-broken") ||
+      !Number.isFinite(w) || w <= 0 ||
+      !Number.isFinite(h) || h <= 0 ||
+      !target.fullUrl
+    ) {
+      e.preventDefault();
+      return;
+    }
     e.dataTransfer.setData("application/json", JSON.stringify({
-      url: img.src, w: el.dataset.w, h: el.dataset.h
+      url: target.fullUrl, w, h
     }));
   });
 
@@ -466,52 +766,53 @@ function createSearchResultCard(target, card) {
 }
 
 // 他言語版の取得と言語切り替えボタンの設定
-function setupLanguageButtons(el, card, target) {
+function setupLanguageButtons(el, card, target, generation = searchGeneration) {
   // そのカード（同セット・同コレクター番号）の他言語版のみをピンポイントで検索（高速・1リクエストで完結）
   const cacheKey = `${card.set}_${card.collector_number}`;
   const printsUri = `https://api.scryfall.com/cards/search?q=set:${encodeURIComponent(card.set)}+cn:%22${encodeURIComponent(card.collector_number)}%22+lang:any&unique=prints`;
 
-  const fetchPromise = printsCache.has(cacheKey)
-    ? Promise.resolve(printsCache.get(cacheKey))
-    : fetchScryfall(printsUri).then(data => {
-        const printCards = (data && data.data) ? data.data : [];
-        printsCache.set(cacheKey, printCards);
-        return printCards;
+  let fetchPromise = printsCache.get(cacheKey);
+  if (!fetchPromise) {
+    fetchPromise = fetchScryfall(printsUri)
+      .then(data => (data && Array.isArray(data.data)) ? data.data : [])
+      .catch(err => {
+        if (printsCache.get(cacheKey) === fetchPromise) {
+          printsCache.delete(cacheKey);
+        }
+        throw err;
       });
+    printsCache.set(cacheKey, fetchPromise);
+  }
 
   fetchPromise.then(printCards => {
+    if (generation !== searchGeneration || !el.isConnected) return;
+
     const langs = {};
     printCards.forEach(p => {
-      let pUrl = null;
+      let pUrls = null;
       let pName = p.name;
       if (target.faceIndex >= 0 && p.card_faces && p.card_faces[target.faceIndex]) {
         const f = p.card_faces[target.faceIndex];
-        if (f.image_uris) pUrl = f.image_uris.png || f.image_uris.normal;
+        pUrls = imageUrlsFromUris(f.image_uris);
         pName = f.printed_name || f.name;
       } else {
-        pUrl = getCardImageUrl(p); // 通常カード
+        pUrls = getCardImageUrls(p); // 通常カード
         pName = p.printed_name || p.name;
       }
 
-      if (pUrl) langs[p.lang] = { url: pUrl, name: pName };
+      if (pUrls) {
+        langs[p.lang] = {
+          fullUrl: pUrls.fullUrl,
+          thumbUrl: pUrls.thumbUrl,
+          name: pName
+        };
+      }
     });
     renderLangButtons(el, langs, card.lang || "en", target);
-  }).catch(err => console.warn("他言語版の取得に失敗:", err));
-}
-
-// Scryfallのページネーションを処理して全データを取得する
-async function fetchAllPrints(url) {
-  let all = [];
-  let next = url;
-  let pageCount = 0;
-  while (next && pageCount < MAX_PAGES) {
-    const data = await fetchScryfall(next);
-    if (!data.data) break;
-    all = all.concat(data.data);
-    next = data.has_more ? data.next_page : null;
-    pageCount++;
-  }
-  return all;
+  }).catch(err => {
+    if (err && err.message === "Canceled by new search") return;
+    console.warn("他言語版の取得に失敗:", err);
+  });
 }
 
 // 言語切り替えボタンのUI生成
@@ -594,6 +895,12 @@ function renderLangButtons(el, langs, initialLang, target) {
     });
   };
 
+  const restoreDraggable = () => {
+    const w = Number(el.dataset.w);
+    const h = Number(el.dataset.h);
+    el.draggable = !el.classList.contains("is-broken") && Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0;
+  };
+
   keys.forEach(lang => {
     const btn = document.createElement("button");
     btn.className = "langBtn";
@@ -602,7 +909,7 @@ function renderLangButtons(el, langs, initialLang, target) {
     
     // ボタンクリック時にカード自体のドラッグが始まらないようにする
     btn.addEventListener("mousedown", (e) => e.stopPropagation());
-    btn.onclick = (e) => {
+    btn.onclick = async (e) => {
       e.stopPropagation();
       const item = langs[lang];
       if (!item) return;
@@ -610,16 +917,22 @@ function renderLangButtons(el, langs, initialLang, target) {
       const cardImg = el.querySelector(".card-img");
       if (!cardImg) return;
 
-      // すでに同じ言語かつ同じURLが表示されている場合はスキップ
-      if (currentLang === lang && cardImg.src === item.url) return;
+      // すでに同じ言語かつ同じURLが表示されている場合
+      if (currentLang === lang && target.thumbUrl === item.thumbUrl) {
+        if (el.classList.contains("is-loading")) {
+          // 別言語への切り替え中だった場合はキャンセルして元の状態に戻す
+          cardImg._loadId = (cardImg._loadId || 0) + 1;
+          el.classList.remove("is-loading");
+          restoreDraggable();
+        }
+        return;
+      }
 
       trackEvent("change_card_language", { target_lang: lang });
 
-      currentLang = lang;
-      updateHighlight(true);
-
-      // ロード中エフェクトをカードに付与
+      // ロード中エフェクトをカードに付与し、切り替え中はドラッグ不可にする
       el.classList.add("is-loading");
+      el.draggable = false;
 
       const startTime = Date.now();
       const MIN_LOADING_TIME = 200; // チラつき防止およびエフェクト視認のための最小表示時間(ms)
@@ -627,50 +940,107 @@ function renderLangButtons(el, langs, initialLang, target) {
       // 連続切り替え時の競合防止用ID
       const loadId = (cardImg._loadId = (cardImg._loadId || 0) + 1);
 
-      const onComplete = () => {
-        if (cardImg._loadId !== loadId) return;
+      try {
+        const preloadedImg = await loadImage(item.thumbUrl);
+        if (cardImg._loadId !== loadId || !el.isConnected) return;
 
         const elapsed = Date.now() - startTime;
         const remaining = Math.max(0, MIN_LOADING_TIME - elapsed);
+        if (remaining > 0) {
+          await new Promise(r => setTimeout(r, remaining));
+          if (cardImg._loadId !== loadId || !el.isConnected) return;
+        }
 
-        setTimeout(() => {
-          if (cardImg._loadId !== loadId) return;
-          el.classList.remove("is-loading");
+        // プリロード成功後に表示画像・カード名・target・ハイライトを差し替える
+        currentLang = lang;
+        cardImg.src = preloadedImg.src;
+        cardImg.alt = item.name;
+        target.fullUrl = item.fullUrl;
+        target.thumbUrl = item.thumbUrl;
+        target.displayName = item.name;
 
-          // 読み込み完了後に画像本来のサイズを取得・更新
-          if (cardImg.naturalWidth && cardImg.naturalHeight) {
-            el.dataset.w = cardImg.naturalWidth;
-            el.dataset.h = cardImg.naturalHeight;
-            const sizeEl = el.querySelector(".size");
-            if (sizeEl) {
-              sizeEl.textContent = `${cardImg.naturalWidth}×${cardImg.naturalHeight}px`;
-            }
+        const nameEl = el.querySelector(".name");
+        if (nameEl) {
+          nameEl.textContent = item.name;
+          nameEl.title = item.name;
+        }
+
+        if (preloadedImg.naturalWidth && preloadedImg.naturalHeight) {
+          el.dataset.w = String(preloadedImg.naturalWidth);
+          el.dataset.h = String(preloadedImg.naturalHeight);
+          const sizeEl = el.querySelector(".size");
+          if (sizeEl) {
+            sizeEl.textContent = `${preloadedImg.naturalWidth}×${preloadedImg.naturalHeight}px`;
           }
-        }, remaining);
-      };
+        }
 
-      cardImg.addEventListener("load", onComplete, { once: true });
-      cardImg.addEventListener("error", () => {
+        el.classList.remove("is-broken");
+        el.classList.remove("is-loading");
+        el.draggable = true;
+        updateHighlight(true);
+      } catch (err) {
         if (cardImg._loadId !== loadId) return;
-        console.warn("カード画像の読み込みに失敗しました:", item.url);
-        onComplete();
-      }, { once: true });
-
-      // 新しい画像URLを設定してロード開始
-      cardImg.src = item.url;
-      target.imgUrl = item.url;
-      target.displayName = item.name;
-
-      const nameEl = el.querySelector(".name");
-      if (nameEl) {
-        nameEl.textContent = item.name;
-        nameEl.title = item.name;
+        console.warn("カード画像の読み込みに失敗しました:", item.thumbUrl, err);
+        el.classList.remove("is-loading");
+        restoreDraggable();
+        await showCustomModal({
+          title: "画像の読み込み失敗",
+          message: "選択した言語のカード画像を読み込めませんでした。",
+          okText: "閉じる",
+          cancelText: null,
+          isDanger: false
+        });
       }
     };
     langArea.appendChild(btn);
   });
   
   updateHighlight(false);
+}
+
+/**
+ * ドロップされたカード情報を検証して配置リストへ追加する
+ * @param {{ url: string, w: number|string, h: number|string }} data
+ * @param {number|null} [insertAt=null]
+ * @param {string} [method='drop_canvas']
+ * @returns {boolean}
+ */
+function addDroppedCard(data, insertAt = null, method = "drop_canvas") {
+  if (!data || typeof data.url !== "string" || !data.url.trim()) return false;
+  const cardW = Number(data.w);
+  const cardH = Number(data.h);
+  if (!Number.isFinite(cardW) || cardW <= 0 || !Number.isFinite(cardH) || cardH <= 0) {
+    return false;
+  }
+
+  const cardRatio = cardH / cardW;
+  const cardItem = { url: data.url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio };
+  if (insertAt !== null && insertAt >= 0 && insertAt <= droppedCards.length) {
+    droppedCards.splice(insertAt, 0, cardItem);
+  } else {
+    droppedCards.push(cardItem);
+  }
+
+  trackEvent("add_card", { total_cards: droppedCards.length, method });
+  renderDropPreview();
+  updateSizeInfo();
+  return true;
+}
+
+/**
+ * application/json 形式のドロップデータを安全にパースしてカードを追加する
+ * @param {string} json
+ * @param {number|null} insertAt
+ * @param {string} method
+ */
+function handleCardJsonDrop(json, insertAt, method) {
+  if (!json) return;
+  try {
+    const parsed = JSON.parse(json);
+    addDroppedCard(parsed, insertAt, method);
+  } catch (err) {
+    console.warn("不正なドロップデータを無視しました:", err);
+  }
 }
 
 ui.dropArea.addEventListener("dragover", (e) => {
@@ -695,17 +1065,7 @@ ui.dropArea.addEventListener("drop", (e) => {
 
   // 検索結果からの新規ドロップ
   const json = e.dataTransfer.getData("application/json");
-  if (json && !e.dataTransfer.getData("text/reorder-idx")) {
-    const { url, w, h } = JSON.parse(json);
-    const cardW = Number(w) || 488;
-    const cardH = Number(h) || 680;
-    const cardRatio = cardH / cardW;
-    if (!baseImageSize) baseImageSize = { w: cardW, h: cardH };
-    droppedCards.push({ url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
-    trackEvent("add_card", { total_cards: droppedCards.length, method: "drop_canvas" });
-    renderDropPreview();
-    updateSizeInfo();
-  }
+  handleCardJsonDrop(json, null, "drop_canvas");
 });
 
 // 画像追加ボタンのクリックイベント
@@ -723,28 +1083,63 @@ ui.fileInput.addEventListener("change", (e) => {
 });
 
 // ローカル画像を読み込み、角丸の透過処理を行ってからリストに追加する
-async function handleFiles(files) {
+async function handleFiles(files, insertAt = null) {
+  let addedCount = 0;
+  let failedCount = 0;
+  const addedItems = [];
+
   for (const file of files) {
-    if (!file.type.startsWith("image/")) continue;
+    if (!file.type.startsWith("image/")) {
+      failedCount++;
+      continue;
+    }
 
     try {
       const rawUrl = await readFileAsDataURL(file);
       const processedUrl = await processRoundCorners(rawUrl);
       const img = await loadImage(processedUrl);
 
-      const cardW = img.naturalWidth || 488;
-      const cardH = img.naturalHeight || 680;
+      const cardW = img.naturalWidth;
+      const cardH = img.naturalHeight;
+      if (!cardW || !cardH) {
+        throw new Error("画像サイズを取得できませんでした");
+      }
       const cardRatio = cardH / cardW;
-      if (!baseImageSize) baseImageSize = { w: cardW, h: cardH };
-      
-      droppedCards.push({ url: processedUrl, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
+
+      addedItems.push({ url: processedUrl, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
+      addedCount++;
     } catch (err) {
+      failedCount++;
       console.error("画像の読み込みに失敗しました:", err);
     }
   }
-  trackEvent("upload_image", { file_count: files.length, total_cards: droppedCards.length });
-  renderDropPreview();
-  updateSizeInfo();
+
+  if (addedItems.length > 0) {
+    if (insertAt !== null && insertAt >= 0 && insertAt <= droppedCards.length) {
+      droppedCards.splice(insertAt, 0, ...addedItems);
+    } else {
+      droppedCards.push(...addedItems);
+    }
+    renderDropPreview();
+    updateSizeInfo();
+  }
+
+  trackEvent("upload_image", {
+    file_count: files.length,
+    added_count: addedCount,
+    failed_count: failedCount,
+    total_cards: droppedCards.length
+  });
+
+  if (failedCount > 0) {
+    await showCustomModal({
+      title: "画像の読み込み失敗",
+      message: `${failedCount}件のファイルを読み込めませんでした。対応している画像ファイルか確認してください。`,
+      okText: "閉じる",
+      cancelText: null,
+      isDanger: false
+    });
+  }
 }
 
 function readFileAsDataURL(file) {
@@ -844,16 +1239,15 @@ async function processRoundCorners(url) {
  * @returns {object|null} 計算されたレイアウト情報、またはカードがない場合はnull
  */
 function calculateLayout() {
-  if (droppedCards.length === 0 || !baseImageSize) {
+  if (droppedCards.length === 0) {
     return null;
   }
 
-  const columns = parseInt(ui.settings.columns.value) || 1;
-  const cardWidth = parseInt(ui.settings.cardWidth.value) || 200;
-  const gap = parseInt(ui.settings.gap.value) || 0;
-  const userTotalWidth = parseInt(ui.settings.totalWidth.value) || 0;
+  const columns = clampInt(ui.settings.columns.value, 1, 1, 20);
+  const cardWidth = clampInt(ui.settings.cardWidth.value, 200, 50, 2000);
+  const gap = clampInt(ui.settings.gap.value, 0, 0, 1000);
+  const userTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 20000);
   const align = ui.settings.align.value;
-  const defaultRatio = baseImageSize ? baseImageSize.h / baseImageSize.w : 1.4;
 
   // カードリストを指定列数で分割して行を作成
   const cardRows = [];
@@ -869,7 +1263,7 @@ function calculateLayout() {
       // 90度回転している場合、幅と高さの比率を入れ替えて計算する
       // 通常: 幅=cardWidth, 高さ=cardWidth*ratio
       // 回転: 幅=cardWidth*ratio, 高さ=cardWidth
-      const cardRatio = card.ratio || defaultRatio;
+      const cardRatio = (Number.isFinite(card.ratio) && card.ratio > 0) ? card.ratio : DEFAULT_CARD_RATIO;
       const isRotated = (card.rotation / 90) % 2 !== 0;
       const w = Math.round(isRotated ? cardWidth * cardRatio : cardWidth);
       const h = Math.round(isRotated ? cardWidth : cardWidth * cardRatio);
@@ -901,7 +1295,6 @@ function renderDropPreview() {
   if (!layout) {
     ui.dropArea.innerHTML = '<p>ここにカードをドラッグ＆ドロップ</p>';
     ui.dropArea.classList.remove("has-cards");
-    baseImageSize = null;
     return;
   }
 
@@ -994,10 +1387,16 @@ function createPreviewCard(cardData, idx) {
     const isLeft = e.clientX < rect.left + rect.width / 2;
     let insertAt = isLeft ? idx : idx + 1;
 
+    // プレビューカード上へのローカルファイルドロップも処理する
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFiles(e.dataTransfer.files, insertAt);
+      return;
+    }
+
     const fromIdxStr = e.dataTransfer.getData("text/reorder-idx");
     if (fromIdxStr !== "") {
-      const fromIdx = parseInt(fromIdxStr);
-      if (fromIdx !== idx) {
+      const fromIdx = parseInt(fromIdxStr, 10);
+      if (Number.isInteger(fromIdx) && fromIdx >= 0 && fromIdx < droppedCards.length && fromIdx !== idx) {
         const [item] = droppedCards.splice(fromIdx, 1);
         // 前から後ろへ移動する場合、削除によってインデックスがずれるのを補正
         if (fromIdx < insertAt) insertAt--;
@@ -1008,16 +1407,7 @@ function createPreviewCard(cardData, idx) {
     } else {
       // 新規ドロップ
       const json = e.dataTransfer.getData("application/json");
-      if (json) {
-        const { url, w, h } = JSON.parse(json);
-        const cardW = Number(w) || 488;
-        const cardH = Number(h) || 680;
-        const cardRatio = cardH / cardW;
-        if (!baseImageSize) baseImageSize = { w: cardW, h: cardH };
-        droppedCards.splice(insertAt, 0, { url, rotation: 0, w: cardW, h: cardH, ratio: cardRatio });
-        trackEvent("add_card", { total_cards: droppedCards.length, method: "drop_between" });
-        renderDropPreview(); updateSizeInfo();
-      }
+      handleCardJsonDrop(json, insertAt, "drop_between");
     }
   });
   card.addEventListener("dragend", () => card.classList.remove("dragging"));
@@ -1026,9 +1416,6 @@ function createPreviewCard(cardData, idx) {
   card.querySelector(".remove-btn").onclick = (e) => {
     e.stopPropagation();
     droppedCards.splice(idx, 1);
-    if (droppedCards.length === 0) {
-      baseImageSize = null;
-    }
     trackEvent("remove_card", { remaining_cards: droppedCards.length });
     renderDropPreview(); updateSizeInfo();
   };
@@ -1058,6 +1445,24 @@ ui.generateBtn.addEventListener("click", async () => {
   const { rows, totalHeight, finalCanvasWidth, settings } = layout;
   const { gap, align } = settings;
 
+  // Canvasのサイズ上限チェック
+  if (
+    finalCanvasWidth <= 0 ||
+    totalHeight <= 0 ||
+    finalCanvasWidth > MAX_CANVAS_DIMENSION ||
+    totalHeight > MAX_CANVAS_DIMENSION ||
+    finalCanvasWidth * totalHeight > MAX_CANVAS_AREA
+  ) {
+    await showCustomModal({
+      title: "出力サイズが大きすぎます",
+      message: `出力サイズ（${finalCanvasWidth} × ${totalHeight}px）が上限を超えています。カード幅や出力画像幅、配置枚数を減らしてください。`,
+      okText: "閉じる",
+      cancelText: null,
+      isDanger: false
+    });
+    return;
+  }
+
   // ローディング表示：ボタンを無効化して進捗を表示
   ui.generateBtn.disabled = true;
   const originalText = ui.generateBtn.textContent;
@@ -1071,62 +1476,91 @@ ui.generateBtn.addEventListener("click", async () => {
         return null;
       }))
     );
-  
+
+    const failedCount = imgs.filter(img => !img).length;
+    if (failedCount > 0) {
+      const proceed = await showCustomModal({
+        title: "画像の読み込み失敗",
+        message: `${failedCount}枚の画像を読み込めませんでした。空白のまま生成しますか？`,
+        okText: "生成する",
+        cancelText: "キャンセル",
+        isDanger: false
+      });
+      if (!proceed) return;
+    }
+
     // Canvasの作成
     const canvas = document.createElement("canvas");
     canvas.width = finalCanvasWidth;
     canvas.height = totalHeight;
     const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas 2Dコンテキストを取得できませんでした");
+    }
 
     let currentY = 0;
     rows.forEach((row, rowIdx) => {
       // 行ごとの配置開始X座標（左揃え、中央揃え、右揃え、はみ出し時は0に制限）
-      let currentX = (align === "center") 
-        ? Math.max(0, (finalCanvasWidth - row.width) / 2) 
-        : (align === "right") 
-          ? Math.max(0, finalCanvasWidth - row.width) 
+      let currentX = (align === "center")
+        ? Math.max(0, (finalCanvasWidth - row.width) / 2)
+        : (align === "right")
+          ? Math.max(0, finalCanvasWidth - row.width)
           : 0;
-    
-    row.items.forEach((item, itemIdx) => {
-      const cardIdx = rowIdx * settings.columns + itemIdx;
-      const img = imgs[cardIdx];
-      if (!img) { currentX += item.w + gap; return; }
 
-      ctx.save();
-      const cx = currentX + item.w / 2;
-      const cy = currentY + item.h / 2;
-      // 回転の中心となる座標へ移動
-      ctx.translate(cx, cy);
-      // Canvasコンテキストを回転させて描画
-      ctx.rotate(item.rotation * Math.PI / 180);
+      row.items.forEach((item, itemIdx) => {
+        const cardIdx = rowIdx * settings.columns + itemIdx;
+        const img = imgs[cardIdx];
+        if (!img) { currentX += item.w + gap; return; }
 
-      const isRotated = (item.rotation / 90) % 2 !== 0;
-      // 回転している場合、描画する画像の幅と高さを入れ替える必要がある
-      // (コンテキストが回転しているため、描画矩形は元の向きで指定する)
-      const drawW = isRotated ? item.h : item.w;
-      const drawH = isRotated ? item.w : item.h;
+        ctx.save();
+        const cx = currentX + item.w / 2;
+        const cy = currentY + item.h / 2;
+        // 回転の中心となる座標へ移動
+        ctx.translate(cx, cy);
+        // Canvasコンテキストを回転させて描画
+        ctx.rotate(item.rotation * Math.PI / 180);
 
-      ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
-      ctx.restore();
+        const isRotated = (item.rotation / 90) % 2 !== 0;
+        // 回転している場合、描画する画像の幅と高さを入れ替える必要がある
+        // (コンテキストが回転しているため、描画矩形は元の向きで指定する)
+        const drawW = isRotated ? item.h : item.w;
+        const drawH = isRotated ? item.w : item.h;
 
-      currentX += item.w + gap;
+        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+        ctx.restore();
+
+        currentX += item.w + gap;
+      });
+      currentY += row.height + gap;
     });
-    currentY += row.height + gap;
-  });
 
-  // 画像のダウンロード
-  const link = document.createElement("a");
-  link.download = `MTG-Tile_${new Date().toISOString().slice(0,10)}_${Date.now()}.png`;
-  link.href = canvas.toDataURL("image/png");
-  link.click();
+    // 画像のダウンロード
+    const dataUrl = canvas.toDataURL("image/png");
+    if (!dataUrl || dataUrl === "data:,") {
+      throw new Error("画像データの生成に失敗しました");
+    }
 
-  trackEvent("generate_image", {
-    card_count: droppedCards.length,
-    columns: settings.columns,
-    canvas_width: finalCanvasWidth,
-    canvas_height: totalHeight
-  });
+    const link = document.createElement("a");
+    link.download = `MTG-Tile_${new Date().toISOString().slice(0, 10)}_${Date.now()}.png`;
+    link.href = dataUrl;
+    link.click();
 
+    trackEvent("generate_image", {
+      card_count: droppedCards.length,
+      columns: settings.columns,
+      canvas_width: finalCanvasWidth,
+      canvas_height: totalHeight,
+      failed_count: failedCount
+    });
+  } catch (err) {
+    console.error("画像生成に失敗しました:", err);
+    await showCustomModal({
+      title: "画像生成エラー",
+      message: "画像の生成に失敗しました。出力サイズやカード枚数を調整して再度お試しください。",
+      okText: "閉じる",
+      cancelText: null,
+      isDanger: false
+    });
   } finally {
     // ローディング表示を解除
     ui.generateBtn.disabled = false;
@@ -1229,7 +1663,6 @@ ui.clearBtn.addEventListener("click", async () => {
   if (!confirmed) return;
 
   droppedCards = [];
-  baseImageSize = null;
   trackEvent("clear_canvas");
   renderDropPreview();
   updateSizeInfo();
@@ -1254,6 +1687,11 @@ function updateSizeInfo() {
 });
 
 // インフォメーションモーダルの制御
+if (ui.appVersion) {
+  const version = typeof window.APP_VERSION === "string" ? window.APP_VERSION.trim() : "";
+  ui.appVersion.textContent = version || "不明";
+}
+
 ui.infoBtn.addEventListener("click", () => {
   ui.infoModal.classList.add("show");
   trackEvent("view_about");

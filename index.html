@@ -36,7 +36,8 @@
   <meta name="twitter:description" content="Scryfall APIを利用してMTGのカード画像を検索し、noteなどのブログ投稿に最適なタイル状コラージュ画像をブラウザ上で簡単に作成・出力できるWebツールです。" />
   <meta name="twitter:image" content="https://matsumotoswitch.github.io/MTG-TileMaker/ogp-image.jpg" />
 
-  <link rel="stylesheet" href="style.css?v=20261016_2" />
+  <style id="fouc-guard">body { visibility: hidden; }</style>
+  <noscript><style>body { visibility: visible !important; }</style></noscript>
 </head>
 <body>
   <main class="container">
@@ -46,10 +47,10 @@
         <div class="toggle-row">
           <label><input type="radio" name="match" value="partial" checked /> 部分一致</label>
           <label><input type="radio" name="match" value="exact" /> 完全一致</label>
-          <a href="https://gatherer.wizards.com/Pages/Default.aspx" target="_blank" class="icon-link push-right" title="Gatherer">
+          <a href="https://gatherer.wizards.com/Pages/Default.aspx" target="_blank" rel="noopener noreferrer" class="icon-link push-right" title="Gatherer">
             <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='32' fill='%23000000'/%3E%3Ctext x='50%25' y='50%25' dy='.35em' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='28'%3EG%3C/text%3E%3C/svg%3E" alt="G" />
           </a>
-          <a href="https://scryfall.com/" target="_blank" class="icon-link" title="Scryfall">
+          <a href="https://scryfall.com/" target="_blank" rel="noopener noreferrer" class="icon-link" title="Scryfall">
             <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='32' fill='%23633c65'/%3E%3Ctext x='50%25' y='50%25' dy='.35em' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='28'%3ESF%3C/text%3E%3C/svg%3E" alt="SF" />
           </a>
           <button id="infoBtn" title="About">i</button>
@@ -72,28 +73,28 @@
         <div class="setting">
           <label>横枚数</label>
           <div class="input-wrapper" data-unit="枚">
-            <input id="columns" type="number" value="3" min="1" />
+            <input id="columns" type="number" value="3" min="1" max="20" />
           </div>
         </div>
     
         <div class="setting">
           <label>カード幅</label>
           <div class="input-wrapper" data-unit="px">
-            <input id="cardWidth" type="number" value="400" min="50" />
+            <input id="cardWidth" type="number" value="400" min="50" max="2000" />
           </div>
         </div>
     
         <div class="setting">
           <label>カード間隔</label>
           <div class="input-wrapper" data-unit="px">
-            <input id="gap" type="number" value="10" min="0" />
+            <input id="gap" type="number" value="10" min="0" max="1000" />
           </div>
         </div>
 
         <div class="setting">
           <label>出力画像幅</label>
           <div class="input-wrapper" data-unit="px">
-            <input id="totalWidth" type="number" value="1240" placeholder="自動" min="1" />
+            <input id="totalWidth" type="number" value="1240" placeholder="自動" min="1" max="20000" />
           </div>
         </div>
 
@@ -127,11 +128,15 @@
   <div id="infoModal" class="modal-overlay">
     <div class="modal-content">
       <h3>MTG-TileMaker について</h3>
+      <p class="app-version">Version <span id="appVersion">—</span></p>
       <p>
         このコンテンツはファンコンテンツ・ポリシーに沿った非公式のファンコンテンツです。ウィザーズ社の認可/許諾は得ていません。題材の一部に、ウィザーズ・オブ・ザ・コースト社の財産を含んでいます。©Wizards of the Coast LLC.
       </p>
       <p>
-        カードデータおよび画像は <a href="https://scryfall.com/" target="_blank">Scryfall</a> によって提供されています。
+        カードデータおよび画像は <a href="https://scryfall.com/" target="_blank" rel="noopener noreferrer">Scryfall</a> によって提供されています。
+      </p>
+      <p>
+        利便性向上のため Google Analytics を利用しており、検索語や操作イベントが送信される場合があります。
       </p>
       <div class="modal-actions">
         <button id="closeModalBtn" class="primary-btn">閉じる</button>
@@ -153,7 +158,7 @@
 
     <!-- テンプレート群 -->
     <template id="search-result-template">
-      <div class="card-item" draggable="true">
+      <div class="card-item" draggable="false">
         <img class="card-img" crossorigin="anonymous" />
         <div class="card-img-loader">
           <div class="card-spinner"></div>
@@ -161,10 +166,10 @@
         </div>
         <div class="card-overlay">
           <div class="name-row">
-            <a class="card-link gatherer-link" target="_blank" title="Gathererで検索">
+            <a class="card-link gatherer-link" target="_blank" rel="noopener noreferrer" title="Gathererで検索">
               <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='32' fill='%23000000'/%3E%3Ctext x='50%25' y='50%25' dy='.35em' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='28'%3EG%3C/text%3E%3C/svg%3E" alt="G" />
             </a>
-            <a class="card-link scryfall-link" target="_blank" title="Scryfallで詳細を見る">
+            <a class="card-link scryfall-link" target="_blank" rel="noopener noreferrer" title="Scryfallで詳細を見る">
               <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='32' fill='%23633c65'/%3E%3Ctext x='50%25' y='50%25' dy='.35em' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='28'%3ESF%3C/text%3E%3C/svg%3E" alt="SF" />
             </a>
             <button class="copy-btn" title="カード名をコピー">
@@ -202,6 +207,106 @@
       </div>
     </template>
 
-  <script src="main.js?v=20261016_4"></script>
+  <script>
+    (async () => {
+      const VERSION_RE = /^\d{4}\.\d{2}\.\d{2}\.\d+$/;
+      const revealBody = () => {
+        const guard = document.getElementById("fouc-guard");
+        if (guard) guard.remove();
+        if (document.body) document.body.style.visibility = "visible";
+      };
+
+      const fetchVersion = async () => {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timerId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+        try {
+          const res = await fetch("version.txt", {
+            cache: "no-store",
+            signal: controller ? controller.signal : undefined
+          });
+          if (!res.ok) return "";
+          const text = (await res.text()).trim();
+          return VERSION_RE.test(text) ? text : "";
+        } catch {
+          return "";
+        } finally {
+          if (timerId !== null) clearTimeout(timerId);
+        }
+      };
+
+      const loadStylesheet = (href, timeoutMs = 5000) => new Promise((resolve, reject) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        let settled = false;
+
+        const timerId = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          link.onload = null;
+          link.onerror = null;
+          resolve();
+        }, timeoutMs);
+
+        link.onload = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          resolve();
+        };
+
+        link.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timerId);
+          link.remove();
+          reject(new Error(`Failed to load stylesheet: ${href}`));
+        };
+
+        link.href = href;
+        document.head.appendChild(link);
+      });
+
+      const loadScript = (src) => new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.onload = () => resolve();
+        script.onerror = () => {
+          script.remove();
+          reject(new Error(`Failed to load script: ${src}`));
+        };
+        script.src = src;
+        document.body.appendChild(script);
+      });
+
+      const version = await fetchVersion();
+      window.APP_VERSION = version;
+      const query = version ? `?v=${encodeURIComponent(version)}` : "";
+
+      try {
+        await loadStylesheet(`style.css${query}`);
+      } catch {
+        if (query) {
+          try {
+            await loadStylesheet("style.css");
+          } catch {
+            // フォールバックも失敗した場合はそのまま続行
+          }
+        }
+      } finally {
+        revealBody();
+      }
+
+      try {
+        await loadScript(`main.js${query}`);
+      } catch {
+        if (query) {
+          try {
+            await loadScript("main.js");
+          } catch (err) {
+            console.error("main.js の読み込みに失敗しました:", err);
+          }
+        }
+      }
+    })();
+  </script>
 </body>
 </html>
