@@ -45,8 +45,14 @@
     <section class="left">
       <div class="search-panel">
         <div class="toggle-row">
-          <label><input type="radio" name="match" value="partial" checked /> 部分一致</label>
-          <label><input type="radio" name="match" value="exact" /> 完全一致</label>
+          <div class="search-tabs" role="tablist">
+            <button id="tabSingle" class="tab-btn active" type="button" role="tab" aria-selected="true">1枚検索</button>
+            <button id="tabBulk" class="tab-btn" type="button" role="tab" aria-selected="false">リスト一括</button>
+          </div>
+          <div class="match-options" id="matchOptions">
+            <label><input type="radio" name="match" value="partial" checked /> 部分一致</label>
+            <label><input type="radio" name="match" value="exact" /> 完全一致</label>
+          </div>
           <a href="https://gatherer.wizards.com/Pages/Default.aspx" target="_blank" rel="noopener noreferrer" class="icon-link push-right" title="Gatherer">
             <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='32' fill='%23000000'/%3E%3Ctext x='50%25' y='50%25' dy='.35em' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold' font-size='28'%3EG%3C/text%3E%3C/svg%3E" alt="G" />
           </a>
@@ -56,9 +62,29 @@
           <button id="infoBtn" title="About">i</button>
         </div>
 
-        <div class="search-input-group">
+        <div class="search-input-group" id="singlePane">
           <input id="searchInput" type="text" placeholder="カード名を入力" />
           <button id="searchBtn">検索</button>
+        </div>
+
+        <div class="bulk-pane" id="bulkPane" hidden>
+          <textarea id="bulkText" rows="6" spellcheck="false" placeholder="1行1枚。例:&#10;4 稲妻&#10;2x Lightning Bolt&#10;召喚：アニマ (FIN) 123&#10;# コメント行は無視されます"></textarea>
+          <div class="bulk-options">
+            <select id="bulkLang" title="言語" aria-label="言語">
+              <option value="ja" selected>日本語優先</option>
+              <option value="en">英語優先</option>
+            </select>
+            <select id="bulkVersion" title="採用版" aria-label="採用版">
+              <option value="latest" selected>最新版</option>
+              <option value="oldest">最古版</option>
+            </select>
+            <select id="bulkMode" title="追加先" aria-label="追加先">
+              <option value="append" selected>末尾に追加</option>
+              <option value="replace">置き換え</option>
+            </select>
+            <button id="bulkRunBtn" type="button">リストから追加</button>
+          </div>
+          <div class="bulk-progress" id="bulkProgress" aria-live="polite"></div>
         </div>
       </div>
 

@@ -448,8 +448,8 @@ function resetLangObserver(generation) {
  * @param {() => boolean} [isCurrent]
  * @returns {Promise<{ cards: Array<Object>, truncated: boolean } | null>}
  */
-async function fetchCardsByQuery(q, isCurrent = () => true) {
-  let url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints&order=name`;
+async function fetchCardsByQuery(q, isCurrent = () => true, order = "name", dir = "") {
+  let url = `https://api.scryfall.com/cards/search?q=${encodeURIComponent(q)}&unique=prints&order=${order}${dir ? `&dir=${dir}` : ""}`;
   const cards = [];
   let pageCount = 0;
   let truncated = false;
@@ -487,6 +487,50 @@ async function fetchCardsByQuery(q, isCurrent = () => true) {
   }
 
   return { cards, truncated };
+}
+
+/**
+ * カードが指定名（正規化済み）と完全一致するか判定する（印刷名・英語名・各面の名前）
+ * @param {Object} card
+ * @param {string} normCompare normalizeForCompare 済みの名前
+ * @returns {boolean}
+ */
+function cardMatchesExactName(card, normCompare) {
+  const pn = normalizeForCompare(card.printed_name);
+  const n = normalizeForCompare(card.name);
+  if (pn === normCompare || n === normCompare) return true;
+  if (card.card_faces) {
+    return card.card_faces.some(f => {
+      const fpn = normalizeForCompare(f.printed_name);
+      const fn = normalizeForCompare(f.name);
+      return fpn === normCompare || fn === normCompare;
+    });
+  }
+  return false;
+}
+
+/**
+ * 完全一致検索（!"..." 構文→記号名向けフレーズ検索→クライアント側完全一致判定）の共通処理
+ * @param {string} normalized クォート除去・コロン正規化済みのカード名
+ * @param {string} lang "ja" | "en"
+ * @param {() => boolean} [isCurrent]
+ * @param {string} [order]
+ * @param {string} [dir]
+ * @returns {Promise<{ cards: Array<Object>, truncated: boolean } | null>}
+ */
+async function fetchExactCards(normalized, lang, isCurrent = () => true, order = "name", dir = "") {
+  // 1. 完全一致構文 !"..." で検索（スペースや記号を含むカード名に対応）
+  const res = await fetchCardsByQuery(`!"${normalized}" lang:${lang}`, isCurrent, order, dir);
+  if (!res) return null;
+  if (res.cards.length > 0) return res;
+
+  // 2. 0件の場合（「召喚：アニマ」などコロン等の記号を含みScryfallの完全一致インデックスが効かない場合）、
+  // フレーズ検索で候補を取得し、クライアント側で完全一致判定を行う
+  const candRes = await fetchCardsByQuery(`"${normalized}" lang:${lang}`, isCurrent, order, dir);
+  if (!candRes) return null;
+  const normCompare = normalizeForCompare(normalized);
+  const cards = candRes.cards.filter(card => cardMatchesExactName(card, normCompare));
+  return { cards, truncated: cards.length > 0 && candRes.truncated };
 }
 
 // 検索ボタンクリック時の処理
@@ -538,33 +582,10 @@ ui.searchBtn.addEventListener("click", async () => {
     let truncated = false;
 
     if (match === "exact") {
-      // 1. 完全一致構文 !"..." で検索（スペースや記号を含むカード名に対応）
-      const res = await fetchCardsByQuery(`!"${normalized}" lang:${lang}`, isCurrent);
+      const res = await fetchExactCards(normalized, lang, isCurrent);
       if (!res || !isCurrent()) return;
       allCards = res.cards;
       truncated = res.truncated;
-
-      // 2. 0件の場合（「召喚：アニマ」などコロン等の記号を含みScryfallの完全一致インデックスが効かない場合）、
-      // フレーズ検索で候補を取得し、クライアント側で完全一致判定を行う
-      if (allCards.length === 0) {
-        const candRes = await fetchCardsByQuery(`"${normalized}" lang:${lang}`, isCurrent);
-        if (!candRes || !isCurrent()) return;
-        const normCompare = normalizeForCompare(normalized);
-        allCards = candRes.cards.filter(card => {
-          const pn = normalizeForCompare(card.printed_name);
-          const n = normalizeForCompare(card.name);
-          if (pn === normCompare || n === normCompare) return true;
-          if (card.card_faces) {
-            return card.card_faces.some(f => {
-              const fpn = normalizeForCompare(f.printed_name);
-              const fn = normalizeForCompare(f.name);
-              return fpn === normCompare || fn === normCompare;
-            });
-          }
-          return false;
-        });
-        truncated = allCards.length > 0 && candRes.truncated;
-      }
     } else {
       // 部分一致:
       // 1. コロンや記号がScryfallの構文エラーにならないようダブルクォーテーションで囲んでフレーズ検索
@@ -2263,6 +2284,366 @@ function updateSizeInfo() {
     return;
   }
   ui.sizeInfo.textContent = `出力予定: ${layout.finalCanvasWidth} × ${layout.totalHeight}px`;
+}
+
+// ----------------------------------------------------------------------------
+// カード名リスト一括追加
+// ----------------------------------------------------------------------------
+const BULK_OPTIONS_KEY = "mtgTileMaker.bulkOptions";
+const BULK_MAX_PER_LINE = 100;
+const BULK_MAX_TOTAL = 300;
+const BULK_IGNORED_LINES = /^(deck|sideboard|commander|companion|mainboard|maybeboard)$/i;
+
+const bulkUi = {
+  tabSingle: document.getElementById("tabSingle"),
+  tabBulk: document.getElementById("tabBulk"),
+  matchOptions: document.getElementById("matchOptions"),
+  singlePane: document.getElementById("singlePane"),
+  bulkPane: document.getElementById("bulkPane"),
+  text: document.getElementById("bulkText"),
+  lang: document.getElementById("bulkLang"),
+  version: document.getElementById("bulkVersion"),
+  mode: document.getElementById("bulkMode"),
+  runBtn: document.getElementById("bulkRunBtn"),
+  progress: document.getElementById("bulkProgress")
+};
+let bulkRunning = false;
+let bulkCancelRequested = false;
+
+/**
+ * 一括追加テキストを解釈して行ごとのエントリに変換する
+ * @param {string} text
+ * @returns {{ entries: Array<{ name: string, qty: number, set: string, cn: string, capped: boolean }>, truncated: boolean }}
+ */
+function parseBulkList(text) {
+  const entries = [];
+  let total = 0;
+  let truncated = false;
+
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (BULK_IGNORED_LINES.test(line)) continue;
+    line = line.replace(/^SB:\s*/i, "").trim();
+    if (!line) continue;
+
+    let qty = 1;
+    const qtyMatch = line.match(/^(\d{1,4})(?:\s*[x×]\s*|\s+)(.+)$/i);
+    if (qtyMatch) {
+      qty = parseInt(qtyMatch[1], 10);
+      line = qtyMatch[2].trim();
+    }
+    if (qty < 1) continue;
+
+    let set = "";
+    let cn = "";
+    const setMatch = line.match(/^(.*?)\s*\(([A-Za-z0-9]{2,6})\)\s*([A-Za-z0-9★\-]+)?\s*$/);
+    if (setMatch && setMatch[1].trim()) {
+      line = setMatch[1].trim();
+      set = setMatch[2].toLowerCase();
+      cn = setMatch[3] || "";
+    }
+    if (!line) continue;
+
+    let capped = false;
+    if (qty > BULK_MAX_PER_LINE) {
+      qty = BULK_MAX_PER_LINE;
+      capped = true;
+    }
+    if (total >= BULK_MAX_TOTAL) {
+      truncated = true;
+      break;
+    }
+    if (total + qty > BULK_MAX_TOTAL) {
+      qty = BULK_MAX_TOTAL - total;
+      truncated = true;
+      capped = true;
+    }
+    total += qty;
+    entries.push({ name: line, qty, set, cn, capped });
+    if (truncated) break;
+  }
+
+  return { entries, truncated };
+}
+
+/**
+ * 言語に応じてカード名のコロン・クォートを正規化する（1枚検索と同じ規則）
+ * @param {string} name
+ * @param {string} lang
+ * @returns {string}
+ */
+function normalizeNameForLang(name, lang) {
+  const n = name.replace(/"/g, "").trim();
+  return lang === "ja" ? n.replace(/:/g, "：") : n.replace(/：/g, ":");
+}
+
+/**
+ * 候補（完全一致した全版）から採用する1版を選ぶ
+ * @param {Array<Object>} cards
+ * @param {"latest"|"oldest"} version
+ * @returns {Object|null}
+ */
+function pickBulkCandidate(cards, version) {
+  const hasImage = (c) => !!(c.image_uris || (c.card_faces || []).some(f => f.image_uris));
+  const isToken = (c) => ["token", "double_faced_token", "emblem"].includes(c.layout);
+  let pool = cards.filter(c => hasImage(c) && Array.isArray(c.games) && c.games.includes("paper") && !isToken(c));
+  if (pool.length === 0) pool = cards.filter(hasImage);
+  if (pool.length === 0) return null;
+
+  const dir = version === "oldest" ? 1 : -1;
+  pool = pool.slice().sort((a, b) => {
+    const da = a.released_at || "";
+    const db = b.released_at || "";
+    if (da !== db) return da < db ? -dir : dir;
+    const na = parseInt(a.collector_number, 10);
+    const nb = parseInt(b.collector_number, 10);
+    const va = Number.isFinite(na) ? na : Number.MAX_SAFE_INTEGER;
+    const vb = Number.isFinite(nb) ? nb : Number.MAX_SAFE_INTEGER;
+    return va - vb;
+  });
+  return pool[0];
+}
+
+/**
+ * 採用したカードから配置用の画像URLとメタデータを作る（入力名に一致する面を優先、無ければ表面）
+ * @param {Object} card
+ * @param {string} name
+ * @returns {{ fullUrl: string, thumbUrl: string, meta: Object } | null}
+ */
+function pickBulkTarget(card, name) {
+  for (const face of getMatchedFaces(card, name)) {
+    const urls = imageUrlsFromUris(face.image_uris);
+    if (urls) {
+      return { ...urls, meta: buildCardMeta(card, face, card.card_faces.indexOf(face)) };
+    }
+  }
+  if (card.image_uris) {
+    const urls = imageUrlsFromUris(card.image_uris);
+    if (urls) return { ...urls, meta: buildCardMeta(card, null, -1) };
+  }
+  if (card.card_faces && card.card_faces[0] && card.card_faces[0].image_uris) {
+    const urls = imageUrlsFromUris(card.card_faces[0].image_uris);
+    if (urls) return { ...urls, meta: buildCardMeta(card, card.card_faces[0], 0) };
+  }
+  return null;
+}
+
+/**
+ * 1エントリを解決して配置用データ（URL・寸法・メタ）を返す。見つからなければ null
+ * @param {{ name: string, set: string, cn: string }} entry
+ * @param {{ lang: string, version: string }} opts
+ * @returns {Promise<{ url: string, w: number, h: number, meta: Object } | null>}
+ */
+async function resolveBulkEntry(entry, opts) {
+  const langs = opts.lang === "en" ? ["en", "ja"] : ["ja", "en"];
+  const order = "released";
+  const dir = opts.version === "oldest" ? "asc" : "desc";
+  let card = null;
+
+  // セット表記がある場合は、そのセット・コレクター番号の版を優先する
+  if (entry.set && /^[a-z0-9]{2,6}$/i.test(entry.set)) {
+    for (const lang of langs) {
+      const nameForLang = normalizeNameForLang(entry.name, lang);
+      const cnPart = entry.cn ? ` cn:"${entry.cn.replace(/"/g, "")}"` : ` !"${nameForLang}"`;
+      const res = await fetchCardsByQuery(`set:${entry.set}${cnPart} lang:${lang}`, () => true, order, dir);
+      if (!res) continue;
+      const normCompare = normalizeForCompare(nameForLang);
+      const matched = res.cards.filter(c => cardMatchesExactName(c, normCompare));
+      card = pickBulkCandidate(matched, opts.version);
+      if (card) break;
+    }
+  }
+
+  // 通常の名前検索（完全一致）。優先言語で見つからなければ次の言語を試す
+  if (!card) {
+    for (const lang of langs) {
+      const res = await fetchExactCards(normalizeNameForLang(entry.name, lang), lang, () => true, order, dir);
+      if (!res || res.cards.length === 0) continue;
+      card = pickBulkCandidate(res.cards, opts.version);
+      if (card) break;
+    }
+  }
+  if (!card) return null;
+
+  const target = pickBulkTarget(card, normalizeNameForLang(entry.name, card.lang === "ja" ? "ja" : "en"));
+  if (!target) return null;
+
+  // 寸法はサムネイル画像を読み込んで取得する（ドラッグ追加と同じ扱い）
+  const img = await loadImage(target.thumbUrl);
+  if (!img.naturalWidth || !img.naturalHeight) return null;
+  return { url: target.fullUrl, w: img.naturalWidth, h: img.naturalHeight, meta: target.meta };
+}
+
+function appendBulkLine(cls, text) {
+  const div = document.createElement("div");
+  div.className = `bulk-line ${cls}`;
+  div.textContent = text;
+  bulkUi.progress.appendChild(div);
+  bulkUi.progress.scrollTop = bulkUi.progress.scrollHeight;
+  return div;
+}
+
+/**
+ * 一括追加の実行中は入力・オプション・タブ切り替えを無効にする
+ * @param {boolean} running
+ */
+function setBulkRunning(running) {
+  bulkRunning = running;
+  [bulkUi.text, bulkUi.lang, bulkUi.version, bulkUi.mode, bulkUi.tabSingle, bulkUi.tabBulk].forEach(el => { el.disabled = running; });
+  bulkUi.runBtn.textContent = running ? "キャンセル" : "リストから追加";
+  bulkUi.runBtn.classList.toggle("running", running);
+}
+
+/**
+ * リスト一括追加を実行する（1件ずつ順に処理し、全体でUndo履歴は1件）
+ */
+async function runBulkAdd() {
+  const { entries, truncated } = parseBulkList(bulkUi.text.value);
+  bulkUi.progress.textContent = "";
+  if (entries.length === 0) {
+    appendBulkLine("note", "追加できる行がありません。");
+    return;
+  }
+
+  const opts = { lang: bulkUi.lang.value, version: bulkUi.version.value };
+  const replaceMode = bulkUi.mode.value === "replace";
+  const hadCards = droppedCards.length > 0;
+  let added = 0;
+  let failed = 0;
+  let changed = false;
+  let canceled = false;
+  const cache = new Map();
+
+  bulkCancelRequested = false;
+  setBulkRunning(true);
+
+  // 進行中の1枚検索の未処理リクエストを破棄して専有する
+  searchGeneration++;
+  isSearching = false;
+  clearApiQueue();
+  if (langObserver) {
+    langObserver.disconnect();
+    langObserver = null;
+  }
+
+  if (replaceMode && hadCards) {
+    droppedCards = [];
+    renderDropPreview();
+    updateSizeInfo();
+    changed = true;
+  }
+
+  try {
+    for (const entry of entries) {
+      if (bulkCancelRequested) {
+        canceled = true;
+        break;
+      }
+
+      const key = `${entry.name}|${entry.set}|${entry.cn}|${opts.lang}|${opts.version}`;
+      let resolved;
+      try {
+        if (cache.has(key)) {
+          resolved = cache.get(key);
+        } else {
+          resolved = await resolveBulkEntry(entry, opts);
+          cache.set(key, resolved);
+        }
+      } catch (err) {
+        console.warn("一括追加の解決に失敗:", entry.name, err);
+        resolved = null;
+      }
+
+      if (!resolved) {
+        failed++;
+        appendBulkLine("fail", `✕ ${entry.name} は見つかりません`);
+        continue;
+      }
+
+      for (let i = 0; i < entry.qty; i++) {
+        droppedCards.push({
+          url: resolved.url,
+          rotation: 0,
+          w: resolved.w,
+          h: resolved.h,
+          ratio: resolved.h / resolved.w,
+          meta: sanitizeMeta(resolved.meta)
+        });
+      }
+      added += entry.qty;
+      changed = true;
+      renderDropPreview();
+      updateSizeInfo();
+      appendBulkLine("ok", `✓ ${entry.name} ×${entry.qty}${entry.capped ? "（枚数を制限）" : ""}`);
+    }
+  } finally {
+    if (changed) recordHistory();
+    setBulkRunning(false);
+  }
+
+  if (truncated) {
+    appendBulkLine("note", `上限（1行${BULK_MAX_PER_LINE}枚・全体${BULK_MAX_TOTAL}枚）を超えた分は打ち切りました。`);
+  }
+  const summary = document.createElement("div");
+  summary.className = "bulk-summary";
+  summary.textContent = `${canceled ? "キャンセルしました: " : ""}${added}枚追加、${failed}件失敗`;
+  bulkUi.progress.appendChild(summary);
+  bulkUi.progress.scrollTop = bulkUi.progress.scrollHeight;
+
+  trackEvent("bulk_add", { line_count: entries.length, added_count: added, failed_count: failed });
+}
+
+function setSearchTab(tab) {
+  const bulk = tab === "bulk";
+  bulkUi.tabSingle.classList.toggle("active", !bulk);
+  bulkUi.tabBulk.classList.toggle("active", bulk);
+  bulkUi.tabSingle.setAttribute("aria-selected", String(!bulk));
+  bulkUi.tabBulk.setAttribute("aria-selected", String(bulk));
+  bulkUi.singlePane.hidden = bulk;
+  bulkUi.matchOptions.hidden = bulk;
+  bulkUi.bulkPane.hidden = !bulk;
+}
+
+function saveBulkOptions() {
+  try {
+    localStorage.setItem(BULK_OPTIONS_KEY, JSON.stringify({
+      lang: bulkUi.lang.value,
+      version: bulkUi.version.value,
+      mode: bulkUi.mode.value
+    }));
+  } catch (err) {
+    console.debug("一括追加オプションの保存に失敗:", err);
+  }
+}
+
+function loadBulkOptions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BULK_OPTIONS_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      if (saved.lang === "ja" || saved.lang === "en") bulkUi.lang.value = saved.lang;
+      if (saved.version === "latest" || saved.version === "oldest") bulkUi.version.value = saved.version;
+      if (saved.mode === "append" || saved.mode === "replace") bulkUi.mode.value = saved.mode;
+    }
+  } catch (err) {
+    console.debug("一括追加オプションの復元に失敗:", err);
+  }
+}
+
+if (bulkUi.runBtn) {
+  bulkUi.tabSingle.addEventListener("click", () => { if (!bulkRunning) setSearchTab("single"); });
+  bulkUi.tabBulk.addEventListener("click", () => { if (!bulkRunning) setSearchTab("bulk"); });
+  bulkUi.runBtn.addEventListener("click", () => {
+    if (bulkRunning) {
+      bulkCancelRequested = true;
+      bulkUi.runBtn.disabled = true;
+      setTimeout(() => { bulkUi.runBtn.disabled = false; }, 300);
+      return;
+    }
+    runBulkAdd();
+  });
+  [bulkUi.lang, bulkUi.version, bulkUi.mode].forEach(el => el.addEventListener("change", saveBulkOptions));
+  loadBulkOptions();
 }
 
 // 設定入力欄の変更イベントリスナー
