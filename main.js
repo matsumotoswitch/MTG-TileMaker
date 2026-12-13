@@ -1173,7 +1173,7 @@ function collectCurrentSettings() {
   const matchVal = checkedMatch && (checkedMatch.value === "partial" || checkedMatch.value === "exact")
     ? checkedMatch.value
     : "partial";
-  const clampedTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 20000);
+  const clampedTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 9999);
 
   return {
     columns: clampInt(ui.settings.columns.value, 1, 1, 20),
@@ -1290,7 +1290,7 @@ function restoreAutosave() {
       if (s.totalWidth === null || s.totalWidth === "") {
         ui.settings.totalWidth.value = "";
       } else if (s.totalWidth !== undefined) {
-        const tw = clampInt(s.totalWidth, 0, 0, 20000);
+        const tw = clampInt(s.totalWidth, 0, 0, 9999);
         ui.settings.totalWidth.value = tw > 0 ? String(tw) : "";
       }
       if (["left", "center", "right"].includes(s.align)) {
@@ -1613,7 +1613,7 @@ function calculateLayout() {
   const columns = clampInt(ui.settings.columns.value, 1, 1, 20);
   const cardWidth = clampInt(ui.settings.cardWidth.value, 200, 50, 2000);
   const gap = clampInt(ui.settings.gap.value, 0, 0, 1000);
-  const userTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 20000);
+  const userTotalWidth = clampInt(ui.settings.totalWidth.value, 0, 0, 9999);
   const align = ui.settings.align.value;
 
   // カードリストを指定列数で分割して行を作成
