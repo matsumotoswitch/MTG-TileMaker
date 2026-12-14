@@ -44,8 +44,6 @@ const ui = {
   searchBtn: document.getElementById("searchBtn"),
   generateBtn: document.getElementById("generateBtn"),
   copyImageBtn: document.getElementById("copyImageBtn"),
-  outputFormat: document.getElementById("outputFormat"),
-  outputBackground: document.getElementById("outputBackground"),
   infoBtn: document.getElementById("infoBtn"),
   infoModal: document.getElementById("infoModal"),
   appVersion: document.getElementById("appVersion"),
@@ -56,7 +54,6 @@ const ui = {
   redoBtn: document.getElementById("redoBtn"),
   clearBtn: document.getElementById("clearBtn"),
   sizeInfo: document.getElementById("sizeInfo"),
-  copyListBtn: document.getElementById("copyListBtn"),
   settings: {
     columns: document.getElementById("columns"),
     cardWidth: document.getElementById("cardWidth"),
@@ -1819,52 +1816,14 @@ function createPreviewCard(cardData, idx) {
 // ----------------------------------------------------------------------------
 // 出力（ダウンロード／クリップボードコピー）
 // ----------------------------------------------------------------------------
-const OUTPUT_FORMATS = {
-  png: { mime: "image/png", ext: "png" },
-  jpeg: { mime: "image/jpeg", ext: "jpg" },
-  webp: { mime: "image/webp", ext: "webp" }
-};
-const OUTPUT_BACKGROUNDS = ["transparent", "white", "black"];
-const OUTPUT_QUALITY = 0.92;
-const OUTPUT_PREFS_KEY = "mtgTileMaker.outputPrefs";
 
 /**
- * 保存済みの出力形式・背景を localStorage から復元する
- */
-function loadOutputPrefs() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(OUTPUT_PREFS_KEY) || "null");
-    if (saved && typeof saved === "object") {
-      if (OUTPUT_FORMATS[saved.format]) ui.outputFormat.value = saved.format;
-      if (OUTPUT_BACKGROUNDS.includes(saved.background)) ui.outputBackground.value = saved.background;
-    }
-  } catch (err) {
-    console.debug("出力設定の復元に失敗:", err);
-  }
-}
-
-/**
- * 現在の出力形式・背景を localStorage へ保存する
- */
-function saveOutputPrefs() {
-  try {
-    localStorage.setItem(OUTPUT_PREFS_KEY, JSON.stringify({
-      format: ui.outputFormat.value,
-      background: ui.outputBackground.value
-    }));
-  } catch (err) {
-    console.debug("出力設定の保存に失敗:", err);
-  }
-}
-
-/**
- * 出力用Canvasを組み立てる（ダウンロードとコピーの共通処理）
+ * 出力用Canvasを組み立てる（ダウンロードとコピーの共通処理、PNG・透明背景固定）
  * サイズ上限・読み込み失敗の確認モーダルもここで行う
- * @param {string} background "transparent" | "white" | "black"
  * @returns {Promise<{ canvas: HTMLCanvasElement, layout: Object, failedCount: number } | null>}
  *   0枚・サイズ超過・キャンセル時は null
  */
-async function buildOutputCanvas(background) {
+async function buildOutputCanvas() {
   const layout = calculateLayout();
   if (!layout) return null;
 
@@ -1916,12 +1875,6 @@ async function buildOutputCanvas(background) {
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     throw new Error("Canvas 2Dコンテキストを取得できませんでした");
-  }
-
-  // 背景色（白・黒の場合は全面を塗りつぶす）
-  if (background === "white" || background === "black") {
-    ctx.fillStyle = background === "white" ? "#ffffff" : "#000000";
-    ctx.fillRect(0, 0, finalCanvasWidth, totalHeight);
   }
 
   let currentY = 0;
@@ -2008,26 +1961,20 @@ async function runOutputTask(btn, busyText, task) {
   }
 }
 
-// 最終的な画像を生成してダウンロードする
+// 最終的な画像を生成してダウンロードする（PNG・透明背景固定）
 ui.generateBtn.addEventListener("click", async () => {
   if (droppedCards.length === 0) return;
 
   await runOutputTask(ui.generateBtn, "生成中...", async () => {
-    const format = OUTPUT_FORMATS[ui.outputFormat.value] ? ui.outputFormat.value : "png";
-    const selectedBg = OUTPUT_BACKGROUNDS.includes(ui.outputBackground.value) ? ui.outputBackground.value : "transparent";
-    // JPEGは透明を持てないため、透明指定でも白背景にする
-    const background = (format === "jpeg" && selectedBg === "transparent") ? "white" : selectedBg;
-
-    const built = await buildOutputCanvas(background);
+    const built = await buildOutputCanvas();
     if (!built) return;
     const { canvas, layout, failedCount } = built;
 
-    const spec = OUTPUT_FORMATS[format];
-    const blob = await canvasToBlob(canvas, spec.mime, format === "png" ? undefined : OUTPUT_QUALITY);
+    const blob = await canvasToBlob(canvas, "image/png");
 
     const blobUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.download = `MTG-Tile_${new Date().toISOString().slice(0, 10)}_${Date.now()}.${spec.ext}`;
+    link.download = `MTG-Tile_${new Date().toISOString().slice(0, 10)}_${Date.now()}.png`;
     link.href = blobUrl;
     link.click();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
@@ -2037,14 +1984,12 @@ ui.generateBtn.addEventListener("click", async () => {
       columns: layout.settings.columns,
       canvas_width: layout.finalCanvasWidth,
       canvas_height: layout.totalHeight,
-      failed_count: failedCount,
-      format,
-      background
+      failed_count: failedCount
     });
   });
 });
 
-// 生成画像をPNGでクリップボードへコピーする
+// 生成画像をPNG・透明背景でクリップボードへコピーする
 ui.copyImageBtn.addEventListener("click", async () => {
   if (droppedCards.length === 0) return;
 
@@ -2063,8 +2008,7 @@ ui.copyImageBtn.addEventListener("click", async () => {
       return;
     }
 
-    const selectedBg = OUTPUT_BACKGROUNDS.includes(ui.outputBackground.value) ? ui.outputBackground.value : "transparent";
-    const built = await buildOutputCanvas(selectedBg);
+    const built = await buildOutputCanvas();
     if (!built) return;
 
     try {
@@ -2087,8 +2031,7 @@ ui.copyImageBtn.addEventListener("click", async () => {
       card_count: droppedCards.length,
       canvas_width: built.layout.finalCanvasWidth,
       canvas_height: built.layout.totalHeight,
-      failed_count: built.failedCount,
-      background: selectedBg
+      failed_count: built.failedCount
     });
   });
 
@@ -2097,10 +2040,6 @@ ui.copyImageBtn.addEventListener("click", async () => {
     setTimeout(() => { ui.copyImageBtn.textContent = originalText; }, 1500);
   }
 });
-
-ui.outputFormat.addEventListener("change", saveOutputPrefs);
-ui.outputBackground.addEventListener("change", saveOutputPrefs);
-loadOutputPrefs();
 
 /**
  * カスタム確認・通知モーダル（ブラウザのalert/confirmに依存しない）
@@ -2247,37 +2186,8 @@ window.addEventListener("keydown", (e) => {
 });
 
 
-// 配置リストをコピーするボタン
-if (ui.copyListBtn) {
-  ui.copyListBtn.addEventListener("click", async () => {
-    if (droppedCards.length === 0) return;
-    const text = droppedCards
-      .map((c, i) => `${i + 1}. ${formatCardLabel(c.meta)}`.trimEnd())
-      .join("\n");
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-        throw new Error("Clipboard API unavailable");
-      }
-      await navigator.clipboard.writeText(text);
-      const original = ui.copyListBtn.dataset.label || (ui.copyListBtn.dataset.label = ui.copyListBtn.textContent);
-      ui.copyListBtn.textContent = "コピーしました";
-      setTimeout(() => { ui.copyListBtn.textContent = original; }, 1500);
-    } catch (err) {
-      console.warn("配置リストのコピーに失敗:", err);
-      await showCustomModal({
-        title: "コピー失敗",
-        message: "クリップボードにコピーできませんでした。",
-        okText: "閉じる",
-        cancelText: null,
-        isDanger: false
-      });
-    }
-  });
-}
-
 // 出力予定サイズの情報を更新して表示する
 function updateSizeInfo() {
-  if (ui.copyListBtn) ui.copyListBtn.disabled = droppedCards.length === 0;
   const layout = calculateLayout();
   if (!layout) {
     ui.sizeInfo.textContent = "出力予定: ―";
@@ -2299,6 +2209,7 @@ const bulkUi = {
   tabBulk: document.getElementById("tabBulk"),
   matchOptions: document.getElementById("matchOptions"),
   singlePane: document.getElementById("singlePane"),
+  options: document.getElementById("bulkOptions"),
   bulkPane: document.getElementById("bulkPane"),
   text: document.getElementById("bulkText"),
   lang: document.getElementById("bulkLang"),
@@ -2601,7 +2512,13 @@ function setSearchTab(tab) {
   bulkUi.tabSingle.setAttribute("aria-selected", String(!bulk));
   bulkUi.tabBulk.setAttribute("aria-selected", String(bulk));
   bulkUi.singlePane.hidden = bulk;
-  bulkUi.matchOptions.hidden = bulk;
+  if (bulkUi.options) bulkUi.options.hidden = !bulk;
+  bulkUi.matchOptions.classList.toggle("is-hidden", bulk);
+  bulkUi.matchOptions.setAttribute("aria-hidden", String(bulk));
+  bulkUi.matchOptions.querySelectorAll("input").forEach(input => {
+    input.disabled = bulk;
+  });
+  ui.results.hidden = bulk;
   bulkUi.bulkPane.hidden = !bulk;
 }
 
